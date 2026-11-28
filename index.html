@@ -6387,7 +6387,13 @@ Administrator Filiallar bo'limida \u270F\uFE0F tugmasi orqali koordinatani tuzat
         allowed: true,
         branch: inside.branch,
         distanceM: inside.distanceM,
-        accuracyM: position.accuracy
+        accuracyM: position.accuracy,
+        lat: position.lat,
+        lng: position.lng,
+        // 28.11.2026: filial hududlari bir-birini qoplasa, qurilma bir
+        // nechta filial ichida bo'ladi - xodimning O'Z filiali ham shu
+        // ro'yxatdan qidiriladi (faqat eng yaqini emas).
+        insideAll: matches.filter((m) => m.inside).map((m) => ({ branch: m.branch, distanceM: m.distanceM }))
       };
     }
     const nearest = matches[0];
@@ -6446,14 +6452,24 @@ Eng yaqini: ${nearest.branch.name} \u2014 ~${nearest.distanceM} metr (ruxsat: ${
         reason: "Bu xodim uchun joylashuvsiz kirish taqiqlangan.\n\nTelefonda GPS (Joylashuv) yoqilganini va brauzerga joylashuvga ruxsat berilganini tekshiring, so'ng qayta urinib ko'ring."
       };
     }
+    // Qurilma xodimning O'Z filiali ichida ham bo'lsa - o'shani olamiz.
+    let gBranch = g.branch, gDist = g.distanceM, gRad = g.radiusM;
+    if (employee.branchId && gBranch && gBranch.id !== employee.branchId) {
+      const ozi = (g.insideAll || []).find((m) => m.branch && m.branch.id === employee.branchId);
+      if (ozi) {
+        gBranch = ozi.branch;
+        gDist = ozi.distanceM;
+        gRad = clampRadius(ozi.branch.radiusM);
+      }
+    }
     // 28.11.2026: avval aniqlik 50 metrdan katta bo'lsa HAR DOIM rad
     // etilardi - GPS'siz kompyuterda (±100-150 m) xodim filial o'rtasida
     // tursa ham. Endi to'g'ri qoida: qurilmaning xatolik doirasi to'liq
     // filial hududi ichiga sig'sa (masofa + xatolik <= radius + 50 m),
     // xodim aniq ish joyida - o'tadi.
     const accuracy = Number(g.accuracyM);
-    const radius = Number(g.radiusM);
-    const masofa = Number(g.distanceM);
+    const radius = Number(gRad);
+    const masofa = Number(gDist);
     const aniq = Number.isFinite(accuracy) && accuracy <= STRICT_LOCATION_MAX_ACCURACY_M;
     const doiraIchida = Number.isFinite(accuracy) && Number.isFinite(radius) && Number.isFinite(masofa) && accuracy <= GEOFENCE_MAX_RADIUS_M && masofa + accuracy <= radius + STRICT_LOCATION_MAX_ACCURACY_M;
     if (!aniq && !doiraIchida) {
@@ -6470,18 +6486,23 @@ Yechim:
 \u2022 yoki Xodimlar bo'limida bu xodimning "qattiq nazorat" belgisini olib tashlang.`
       };
     }
-    if (employee.branchId && g.branch && g.branch.id !== employee.branchId) {
+    if (employee.branchId && gBranch && gBranch.id !== employee.branchId) {
       const own = (branches || []).find((b) => b.id === employee.branchId);
+      // O'z filialigacha masofani ham ko'rsatamiz - qancha uzoqligi bilinsin.
+      let ozMasofa = "";
+      if (own && validBranchCoords(own) && Number.isFinite(Number(g.lat)) && Number.isFinite(Number(g.lng))) {
+        ozMasofa = ` (~${haversineMeters(Number(own.lat), Number(own.lng), Number(g.lat), Number(g.lng))} metr, ruxsat: ${clampRadius(own.radiusM)} metr)`;
+      }
       return {
         allowed: false,
         title: "O'z ish joyingizda emassiz",
-        reason: `Siz hozir "${g.branch.name}" hududidasiz.
-Sizning ish joyingiz: ${own ? own.name : "boshqa filial"}.
+        reason: `Siz hozir "${gBranch.name}" hududidasiz.
+Sizning ish joyingiz: ${own ? own.name : "boshqa filial"}${ozMasofa}.
 
 Qattiq nazorat yoqilgan \u2014 faqat o'z ish joyingizda belgilana oladi.`
       };
     }
-    return { allowed: true };
+    return { allowed: true, branch: gBranch };
   }
 
   // src/business/authService.js
@@ -8192,7 +8213,10 @@ Qattiq nazorat yoqilgan \u2014 faqat o'z ish joyingizda belgilana oladi.`
           accuracyM: branchResult.accuracyM != null ? branchResult.accuracyM : null,
           distanceM: branchResult.distanceM != null ? branchResult.distanceM : null,
           radiusM: clampRadius(branchResult.branch && branchResult.branch.radiusM),
-          branch: branchResult.branch
+          branch: branchResult.branch,
+          insideAll: branchResult.insideAll || [],
+          lat: branchResult.lat,
+          lng: branchResult.lng
         };
         return { allowed: true, branch: branchResult.branch };
       }
@@ -8245,6 +8269,12 @@ Qattiq nazorat yoqilgan \u2014 faqat o'z ish joyingizda belgilana oladi.`
     };
   }
   async function strictLocationGate(employee, branches) {
+    // 28.11.2026: qurilma xodimning o'z filiali ichida ham bo'lsa, davomat
+    // o'sha filialga yoziladi (hududlar qoplashganda eng yaqini emas).
+    if (employee && employee.branchId && currentBranch && currentBranch.id !== employee.branchId) {
+      const ozi = (lastGate.insideAll || []).find((m) => m.branch && m.branch.id === employee.branchId);
+      if (ozi) currentBranch = ozi.branch;
+    }
     if (!isStrictLocationEmployee(employee)) return true;
     let list = branches;
     if ((!list || !list.length) && employee.branchId) {
@@ -15200,6 +15230,7 @@ Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan alma
   // Versiyalar tarixi. Har safar yangi versiya chiqarilganda SHU RO'YXATGA
   // eng tepaga yangi qator qo'shiladi (n - ketma-ket raqam).
   var APP_CHANGELOG = [
+    { n: 31, d: "2026-11-28", note: "Filial hududlari qoplashganda xodimning o'z filiali tanlanadi (qattiq nazoratda 'o'z ish joyingizda emassiz' xatosi tuzatildi)." },
     { n: 30, d: "2026-11-28", note: "Filial (va joylashuv qulfi) radiusi endi 5000 metrgacha." },
     { n: 29, d: "2026-11-28", note: "Qattiq nazoratdagi xodim: GPS'siz kompyuterda ham xatolik doirasi filial ichida bo'lsa o'tadi; rad etilsa aniq yechim yoziladi." },
     { n: 28, d: "2026-11-28", note: "Rad etilgan kirishdan keyin kiosk to'xtab qolmaydi. Joylashuv har tekshiruvda yangidan o'lchanadi. Joylashuv: Google joy belgisi (pin) to'g'ri o'qiladi, Yandex/2GIS/OSM/gradus/vergulli raqamlar; noaniq GPS uchun aniq xabar; admin tugmalari har safar yangidan o'lchaydi." },
@@ -15270,7 +15301,7 @@ Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan alma
   }
 
   // src/ui/appEntry.js
-  var BUILD_STAMP = "2026-11-28 18:50";
+  var BUILD_STAMP = "2026-11-28 19:10";
   console.log("Den Aroma build: " + BUILD_STAMP);
   var buildTag = document.createElement("div");
   buildTag.textContent = APP_CHANGELOG[0].n + "-versiya \u00b7 " + BUILD_STAMP;
