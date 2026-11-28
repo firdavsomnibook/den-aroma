@@ -2295,6 +2295,136 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     const dbFs = getFirestore(app);
     const nowIso2 = () => (/* @__PURE__ */ new Date()).toISOString();
     const usernameToEmail = (username) => `${username.trim().toLowerCase()}@shifoat.local`;
+    // 28.11.2026 so'rovi: "IDEAL ADMIN" - dasturga mixlangan asosiy admin.
+    // Login: admin. Uni hech kim o'chira olmaydi, rolini/loginini o'zgartira
+    // olmaydi, parolini faqat o'zi almashtiradi. Boshqa adminlarni o'chirish
+    // va ularning parolini almashtirish FAQAT shu adminga ruxsat.
+    // Kimligi Firestore'dagi system/idealAdmin hujjatida (uid) saqlanadi -
+    // u hujjatni ham hech kim o'zgartira/o'chira olmaydi (rules).
+    const IDEAL_ADMIN_USERNAME = "admin";
+    const IDEAL_ADMIN_EMAIL = "ideal-admin@shifoat.local";
+    const IDEAL_ADMIN_PASSWORD = "111111";
+    // 28.11.2026 (2): asosiy adminning paroli users hujjatida EMAS, faqat
+    // o'zi o'qiy oladigan system/idealSecret hujjatida saqlanadi - boshqa
+    // adminlar uni hech qayerda ko'ra olmaydi.
+    async function getIdealSecret2() {
+      try {
+        const snap = await getDoc(doc(dbFs, "system", "idealSecret"));
+        return snap.exists() ? snap.data().password || null : null;
+      } catch (err) {
+        return null;
+      }
+    }
+    async function getIdealAdminUid2() {
+      try {
+        const snap = await getDoc(doc(dbFs, "system", "idealAdmin"));
+        return snap.exists() && snap.data().uid ? snap.data().uid : null;
+      } catch (err) {
+        return null;
+      }
+    }
+    // Super Admin kirganda chaqiriladi: ideal admin hali yo'q bo'lsa,
+    // yaratadi (Auth hisobi + users hujjati + system/idealAdmin belgisi).
+    // Yarim yo'lda to'xtab qolgan bo'lsa (masalan, rules hali yangilanmagan),
+    // keyingi kirishda davom ettiradi.
+    async function ensureIdealAdmin2(actorId) {
+      const markerRef = doc(dbFs, "system", "idealAdmin");
+      const marker = await getDoc(markerRef);
+      if (marker.exists() && marker.data().uid) {
+        const uid2 = marker.data().uid;
+        const us = await getDoc(doc(dbFs, "users", uid2));
+        // Asosiy admin o'zi kirganda: parolni users hujjatidan yashirin
+        // joyga ko'chiradi.
+        if (actorId === uid2 && us.exists() && us.data().recoveryPassword) {
+          await setDoc(doc(dbFs, "system", "idealSecret"), { password: us.data().recoveryPassword, updatedAt: nowIso2() });
+          await updateDoc(doc(dbFs, "users", uid2), { recoveryPassword: deleteField() });
+        }
+        if (!us.exists()) {
+          await setDoc(doc(dbFs, "users", uid2), {
+            username: IDEAL_ADMIN_USERNAME,
+            fullName: IDEAL_ADMIN_USERNAME,
+            role: "SUPER_ADMIN",
+            isActive: true,
+            createdAt: nowIso2(),
+            permissions: [],
+            linkedEmployeeId: null,
+            authEmail: IDEAL_ADMIN_EMAIL,
+            isIdealAdmin: true
+          });
+        }
+        return { created: false, uid: uid2 };
+      }
+      const all = await getDocs(collection(dbFs, "users"));
+      const existingIdeal = all.docs.find((d) => d.data().authEmail === IDEAL_ADMIN_EMAIL);
+      // Login "admin" faqat ideal adminniki bo'lishi kerak: shu loginli
+      // boshqa (eski) hisob bo'lsa, uning logini "admin_eski" ga o'zgaradi.
+      for (const d of all.docs) {
+        if (existingIdeal && d.id === existingIdeal.id) continue;
+        if ((d.data().username || "").trim().toLowerCase() === IDEAL_ADMIN_USERNAME) {
+          await updateDoc(doc(dbFs, "users", d.id), { username: "admin_eski", fullName: "admin_eski" });
+          addAuditLog2(actorId, "", "ADMIN_USERNAME_CHANGED", "user", d.id, "username=admin_eski (ideal admin uchun bo'shatildi)").catch(() => {
+          });
+        }
+      }
+      let uid = existingIdeal ? existingIdeal.id : null;
+      if (!uid) {
+        const secondaryApp = initializeApp(firebaseConfig, `Ideal-${Date.now()}`);
+        let secondaryAuth;
+        try {
+          secondaryAuth = initializeAuth(secondaryApp, { persistence: inMemoryPersistence });
+        } catch (err) {
+          secondaryAuth = getAuth(secondaryApp);
+        }
+        try {
+          try {
+            uid = (await createUserWithEmailAndPassword(secondaryAuth, IDEAL_ADMIN_EMAIL, IDEAL_ADMIN_PASSWORD)).user.uid;
+          } catch (err) {
+            if (err && err.code === "auth/email-already-in-use") {
+              uid = (await signInWithEmailAndPassword(secondaryAuth, IDEAL_ADMIN_EMAIL, IDEAL_ADMIN_PASSWORD)).user.uid;
+            } else {
+              throw err;
+            }
+          }
+        } finally {
+          await deleteApp(secondaryApp).catch(() => {
+          });
+        }
+        await setDoc(doc(dbFs, "users", uid), {
+          username: IDEAL_ADMIN_USERNAME,
+          fullName: IDEAL_ADMIN_USERNAME,
+          role: "SUPER_ADMIN",
+          isActive: true,
+          createdAt: nowIso2(),
+          permissions: [],
+          recoveryPassword: IDEAL_ADMIN_PASSWORD,
+          linkedEmployeeId: null,
+          authEmail: IDEAL_ADMIN_EMAIL,
+          isIdealAdmin: true
+        });
+      }
+      await setDoc(markerRef, { uid, username: IDEAL_ADMIN_USERNAME, createdAt: nowIso2(), createdBy: actorId || "" });
+      addAuditLog2(actorId, "", "IDEAL_ADMIN_CREATED", "user", uid, "username=admin").catch(() => {
+      });
+      return { created: true, uid };
+    }
+    // Ideal adminga oid cheklovlar (kodda; serverda esa rules tekshiradi).
+    async function guardIdeal(targetId, actorId, action) {
+      const ideal = await getIdealAdminUid2();
+      if (!ideal) return;
+      const targetIsIdeal = targetId === ideal;
+      const actorIsIdeal = actorId === ideal;
+      if (action === "delete") {
+        if (targetIsIdeal) throw new Error("Asosiy adminni (admin) o'chirib bo'lmaydi.");
+        if (!actorIsIdeal) throw new Error("Adminlarni faqat asosiy admin (admin) o'chira oladi.");
+      } else if (action === "role" || action === "username") {
+        if (targetIsIdeal) throw new Error("Asosiy adminning (admin) rolini va loginini o'zgartirib bo'lmaydi.");
+      } else if (action === "password") {
+        if (targetIsIdeal && !actorIsIdeal) throw new Error("Asosiy adminning parolini faqat uning o'zi almashtira oladi.");
+        if (!actorIsIdeal && targetId !== actorId) throw new Error("Boshqa adminlarning parolini faqat asosiy admin (admin) almashtira oladi.");
+      } else if (action === "permissions") {
+        if (targetIsIdeal && !actorIsIdeal) throw new Error("Asosiy adminning huquqlarini o'zgartirib bo'lmaydi.");
+      }
+    }
     function docToObject(snap) {
       return { id: snap.id, ...snap.data() };
     }
@@ -2895,6 +3025,11 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
         (d) => (d.data().username || "").trim().toLowerCase() === lowerUsername
       );
       if (collided) throw new Error(`'${username}' logini allaqachon band.`);
+      if (lowerUsername === IDEAL_ADMIN_USERNAME && actorId !== null) throw new Error("'admin' logini asosiy adminga ajratilgan.");
+      if (["admin11", "m.ali"].includes(lowerUsername) && actorId !== null) {
+        const idealNow = await getIdealAdminUid2();
+        if (idealNow && actorId !== idealNow) throw new Error("Egasi loginlarini (admin11, M.Ali) faqat asosiy admin bera oladi.");
+      }
       const email = `admin-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}@shifoat.local`;
       const secondaryApp = initializeApp(firebaseConfig, `Secondary-${Date.now()}`);
       let secondaryAuth;
@@ -3010,7 +3145,8 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     async function login2(username, password) {
       const lowerUsername = username.trim().toLowerCase();
       let email = usernameToEmail(username);
-      try {
+      if (lowerUsername === IDEAL_ADMIN_USERNAME) email = IDEAL_ADMIN_EMAIL;
+      else try {
         const snap = await getDocs(collection(dbFs, "users"));
         const match = snap.docs.find(
           (d) => (d.data().username || "").trim().toLowerCase() === lowerUsername
@@ -3031,6 +3167,7 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
       }
     }
     async function deleteAdminUser2(userId, actorId) {
+      await guardIdeal(userId, actorId, "delete");
       const targetSnap = await getDoc(doc(dbFs, "users", userId));
       if (!targetSnap.exists()) throw new Error("Admin topilmadi.");
       const targetData = targetSnap.data();
@@ -3089,11 +3226,24 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
       return new Set(user ? user.permissions || [] : []);
     }
     async function setPermissions2(userId, permissionKeys, actorId) {
+      await guardIdeal(userId, actorId, "permissions");
       await updateDoc(doc(dbFs, "users", userId), { permissions: [...permissionKeys] });
       await addAuditLog2(actorId, "", "PERMISSIONS_UPDATED", "user", userId, `permissions=${[...permissionKeys].join(",")}`);
     }
     async function updateAdminUsername2(userId, newUsername, actorId) {
       const trimmed = String(newUsername || "").trim();
+      await guardIdeal(userId, actorId, "username");
+      if (trimmed.toLowerCase() === IDEAL_ADMIN_USERNAME) throw new Error("'admin' logini asosiy adminga ajratilgan.");
+      // Egasi loginlarini (admin11, M.Ali) faqat asosiy admin beradi/o'zgartiradi.
+      const idealNow = await getIdealAdminUid2();
+      if (idealNow && actorId !== idealNow) {
+        const OWNER_NAMES = ["admin11", "m.ali"];
+        const cur = await getDoc(doc(dbFs, "users", userId));
+        const curName = cur.exists() ? String(cur.data().username || "").trim().toLowerCase() : "";
+        if (curName !== trimmed.toLowerCase() && (OWNER_NAMES.includes(trimmed.toLowerCase()) || OWNER_NAMES.includes(curName))) {
+          throw new Error("Egasi loginlarini (admin11, M.Ali) faqat asosiy admin o'zgartira oladi.");
+        }
+      }
       if (trimmed.length < 3) throw new Error("Login kamida 3 ta belgidan iborat bo'lishi kerak.");
       const [userSnap, empSnap] = await Promise.all([
         getDocs(query(collection(dbFs, "users"), where("username", "==", trimmed))),
@@ -3110,11 +3260,13 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
       return { id: userId, username: trimmed };
     }
     async function setUserRole2(userId, role, actorId) {
+      await guardIdeal(userId, actorId, "role");
       await updateDoc(doc(dbFs, "users", userId), { role });
       await addAuditLog2(actorId, "", "ADMIN_ROLE_CHANGED", "user", userId, `role=${role}`);
     }
     async function resetAdminPassword2(userId, newPassword, actorId) {
       if (newPassword.length < MIN_PASSWORD_LENGTH) throw new Error(MIN_PASSWORD_MESSAGE);
+      await guardIdeal(userId, actorId, "password");
       if (auth.currentUser && auth.currentUser.uid === userId) {
         try {
           await updatePassword(auth.currentUser, newPassword);
@@ -3124,7 +3276,11 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
           }
           throw err;
         }
-        await updateDoc(doc(dbFs, "users", userId), { recoveryPassword: newPassword });
+        if (userId === await getIdealAdminUid2()) {
+          await setDoc(doc(dbFs, "system", "idealSecret"), { password: newPassword, updatedAt: nowIso2() });
+        } else {
+          await updateDoc(doc(dbFs, "users", userId), { recoveryPassword: newPassword });
+        }
         await addAuditLog2(actorId, "", "ADMIN_PASSWORD_RESET", "user", userId, "self");
         return;
       }
@@ -3377,6 +3533,9 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
       setUserRole: setUserRole2,
       resetAdminPassword: resetAdminPassword2,
       deleteAdminUser: deleteAdminUser2,
+      getIdealAdminUid: getIdealAdminUid2,
+      getIdealSecret: getIdealSecret2,
+      ensureIdealAdmin: ensureIdealAdmin2,
       setLinkedEmployee: setLinkedEmployee2,
       saveAdminFaceVectors: saveAdminFaceVectors2,
       hasAdminFaceEnrolled: hasAdminFaceEnrolled2,
@@ -3409,6 +3568,9 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     createFirstSchedule: () => createFirstSchedule,
     createUser: () => createUser,
     deleteAdminUser: () => deleteAdminUser,
+    getIdealAdminUid: () => getIdealAdminUid,
+    getIdealSecret: () => getIdealSecret,
+    ensureIdealAdmin: () => ensureIdealAdmin,
     deleteBranch: () => deleteBranch,
     deleteEmployee: () => deleteEmployee,
     deleteLatePermission: () => deleteLatePermission,
@@ -4215,6 +4377,15 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     candidates.sort((a, b) => a.createdAt > b.createdAt ? -1 : 1);
     const best = candidates[0];
     return { username: best.username, password: best.recoveryPassword };
+  }
+  async function getIdealAdminUid() {
+    return null;
+  }
+  async function ensureIdealAdmin() {
+    return null;
+  }
+  async function getIdealSecret() {
+    return null;
   }
   async function getAuthDebugInfo() {
     return { uid: "local-mode", hasUserDoc: true, role: null, probes: [] };
@@ -6202,7 +6373,6 @@ Qattiq nazorat yoqilgan \u2014 faqat o'z ish joyingizda belgilana oladi.`
     manage_admins: "Adminlarni boshqarish",
     // 01.09.2026 so'rovi: adminni butunlay O'CHIRISH — "Adminlarni
     // boshqarish"dan alohida, chunki bu qaytarib bo'lmaydigan amal.
-    delete_admins: "Adminlarni o'chirish",
     // 04.09.2026 so'rovi: "Xavfsizlik paneli" — noma'lum yuzlar jurnali.
     // MUHIM: bu huquq MAVJUD adminlarga avtomatik BERILMAYDI (ularning
     // permissions ro'yxatida bu kalit yo'q). Yangi admin yaratilganda
@@ -11850,7 +12020,9 @@ Qulf ishlashi uchun "Locatsiya qulfi yoqilgan" katagini belgilab, qaytadan "Saql
       const row = document.createElement("label");
       row.style.cssText = "display:block; font-size:13px; margin:4px 0;";
       const checked = current.has(key) ? " checked" : "";
-      row.innerHTML = `<input type="checkbox" data-edit-permission="${key}"${checked} /> ${label}`;
+      // Maxfiy huquqlarni faqat egasi (admin11 / M.Ali / asosiy admin) beradi.
+      const locked = ["security_panel", "payroll_panel", "bonus_fine_manage"].includes(key) && !isDeleteOwnerLogin(_user6.username);
+      row.innerHTML = `<input type="checkbox" data-edit-permission="${key}"${checked}${locked ? " disabled" : ""} /> ${label}${locked ? ' <span class="muted" style="font-size:11px;">(faqat egasi beradi)</span>' : ""}`;
       box.appendChild(row);
     }
     if (user.role === ROLE_SUPER_ADMIN) {
@@ -11906,7 +12078,11 @@ Qulf ishlashi uchun "Locatsiya qulfi yoqilgan" katagini belgilab, qaytadan "Saql
       (a, b) => a.createdAt > b.createdAt ? 1 : a.createdAt < b.createdAt ? -1 : 0
     );
     const primaryAdminId = sortedByAge.length ? sortedByAge[0].id : null;
-    const viewerIsPrimary = _user6.id === primaryAdminId;
+    // 28.11.2026: asosiy (ideal) admin bor bo'lsa - parollarni faqat u ko'radi
+    // va boshqa adminlarni faqat u o'chiradi / parolini almashtiradi.
+    const idealUid = typeof _db8.getIdealAdminUid === "function" ? await _db8.getIdealAdminUid() : null;
+    const viewerIsIdeal = !!idealUid && _user6.id === idealUid;
+    const viewerIsPrimary = idealUid ? viewerIsIdeal : _user6.id === primaryAdminId;
     const thPassword = document.getElementById("thAdminPassword");
     if (thPassword) thPassword.style.display = viewerIsPrimary ? "" : "none";
     const permCounts = await Promise.all(users.map(
@@ -11916,15 +12092,21 @@ Qulf ishlashi uchun "Locatsiya qulfi yoqilgan" katagini belgilab, qaytadan "Saql
     const viewerIsDeleteOwner = isDeleteOwnerLogin(_user6.username);
     const viewerPerms = _user6.role === ROLE_SUPER_ADMIN ? await _db8.getPermissions(_user6.id).catch(() => /* @__PURE__ */ new Set()) : await _db8.getPermissions(_user6.id);
     const canDeleteAdmins = viewerIsDeleteOwner || viewerPerms.has("delete_admins");
+    // 28.11.2026 (2): boshqa adminlar ro'yxatda asosiy adminni umuman
+    // ko'rmaydi; asosiy admin esa o'zini ko'radi (paroli bilan).
+    const idealSecret = viewerIsIdeal && typeof _db8.getIdealSecret === "function" ? await _db8.getIdealSecret() : null;
     for (const u of users) {
       const isSuper = u.role === ROLE_SUPER_ADMIN;
+      const isIdeal = !!idealUid && u.id === idealUid;
+      if (isIdeal && !viewerIsIdeal) continue;
+      if (isIdeal) u.recoveryPassword = idealSecret || u.recoveryPassword;
       const permCount = isSuper ? "\u2014" : permCountByUserId.get(u.id).size;
       const linkedEmployee = u.linkedEmployeeId ? employeeById.get(u.linkedEmployeeId) : null;
       const linkedText = linkedEmployee ? `${linkedEmployee.firstName} ${linkedEmployee.lastName || ""}`.trim() : "\u2014";
       const passwordCellStyle = viewerIsPrimary ? "" : ' style="display:none;"';
       const passwordCellText = viewerIsPrimary ? u.recoveryPassword || "\u2014" : "";
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${escapeHtml(u.username)}</td><td>${escapeHtml(u.fullName || "")}</td><td>${isSuper ? "Super Admin" : "Admin"}</td><td>${permCount}</td><td>${escapeHtml(linkedText)}</td><td class="admin-password-cell"${passwordCellStyle}>${passwordCellText}</td><td></td>`;
+      tr.innerHTML = `<td>${escapeHtml(u.username)}${isIdeal ? ' <span style="color:var(--shifoat-red); font-weight:700; white-space:nowrap;">\u{1F512} Asosiy admin</span>' : ""}</td><td>${escapeHtml(u.fullName || "")}</td><td>${isSuper ? "Super Admin" : "Admin"}</td><td>${permCount}</td><td>${escapeHtml(linkedText)}</td><td class="admin-password-cell"${passwordCellStyle}>${passwordCellText}</td><td></td>`;
       const actionsCell = tr.lastElementChild;
       if (!isSuper) {
         const promoteBtn = document.createElement("button");
@@ -11948,7 +12130,7 @@ Qulf ishlashi uchun "Locatsiya qulfi yoqilgan" katagini belgilab, qaytadan "Saql
         });
         actionsCell.appendChild(promoteBtn);
       }
-      if (viewerIsPrimary) {
+      if (isIdeal ? viewerIsIdeal : viewerIsPrimary || u.id === _user6.id) {
         const changePwBtn = document.createElement("button");
         changePwBtn.className = "btn btn-secondary";
         changePwBtn.textContent = "\u{1F511} Parolni almashtirish";
@@ -11974,7 +12156,7 @@ Qulf ishlashi uchun "Locatsiya qulfi yoqilgan" katagini belgilab, qaytadan "Saql
         });
         actionsCell.appendChild(changePwBtn);
       }
-      if (canDeleteAdmins) {
+      if ((idealUid ? true : canDeleteAdmins) && !isIdeal) {
         const editBtn = document.createElement("button");
         editBtn.className = "btn btn-secondary admin-edit-btn";
         editBtn.textContent = "\u270F\uFE0F Tahrirlash";
@@ -11982,7 +12164,7 @@ Qulf ishlashi uchun "Locatsiya qulfi yoqilgan" katagini belgilab, qaytadan "Saql
         editBtn.addEventListener("click", () => openEditModal(u));
         actionsCell.appendChild(editBtn);
       }
-      if (canDeleteAdmins && u.id !== _user6.id) {
+      if ((idealUid ? viewerIsIdeal && !isIdeal : canDeleteAdmins) && u.id !== _user6.id) {
         const deleteBtn = document.createElement("button");
         deleteBtn.className = "btn btn-secondary admin-delete-btn";
         deleteBtn.textContent = "\u{1F5D1} O'chirish";
@@ -12381,7 +12563,6 @@ Bu amalni orqaga qaytarib bo'lmaydi.`,
     edit_attendance: "Davomat tahrir",
     view_salary_rates: "Stavka",
     manage_admins: "Adminlar",
-    delete_admins: "Admin o'chirish",
     security_panel: "Xavfsizlik",
     payroll_panel: "Maosh paneli",
     bonus_fine_manage: "Bonus/jarima"
@@ -12413,7 +12594,8 @@ Bu amalni orqaga qaytarib bo'lmaydi.`,
       })
     ]);
     const erkin = new Set(await erkinKirishRoyxati(_db13));
-    const faolUsers = users.filter((u) => u.isActive !== false);
+    const idealUid = typeof _db13.getIdealAdminUid === "function" ? await _db13.getIdealAdminUid() : null;
+    const faolUsers = users.filter((u) => u.isActive !== false && !(idealUid && u.id === idealUid && _user11.id !== idealUid));
     const huquqlar = await Promise.all(
       faolUsers.map((u) => _db13.getPermissions(u.id).catch(() => /* @__PURE__ */ new Set()))
     );
@@ -14570,6 +14752,14 @@ DIQQAT: bu filialga ${employeeCount} ta xodim biriktirilgan. O'chirilsa, ular he
     if (user.role === "SUPER_ADMIN" && db2.forceUpdateSpeedSettings) {
       db2.forceUpdateSpeedSettings().catch((err) => console.error("Speed settings update failed:", err));
     }
+    // 28.11.2026: asosiy (ideal) admin bo'lmasa - avtomatik yaratiladi.
+    if (user.role === "SUPER_ADMIN" && typeof db2.ensureIdealAdmin === "function") {
+      try {
+        await vaqtBilanCheklash(db2.ensureIdealAdmin(user.id), 2e4);
+      } catch (err) {
+        console.error("Ideal admin yaratilmadi:", err);
+      }
+    }
     initBranding(db2);
     document.getElementById("adminRoot").style.display = "flex";
     document.getElementById("sidebarUser").textContent = `${user.fullName || user.username} (${user.role === "SUPER_ADMIN" ? "Super Admin" : "Admin"})`;
@@ -14757,6 +14947,8 @@ DIQQAT: bu filialga ${employeeCount} ta xodim biriktirilgan. O'chirilsa, ular he
   // Versiyalar tarixi. Har safar yangi versiya chiqarilganda SHU RO'YXATGA
   // eng tepaga yangi qator qo'shiladi (n - ketma-ket raqam).
   var APP_CHANGELOG = [
+    { n: 25, d: "2026-11-28", note: "Asosiy admin boshqa adminlarga ko'rinmaydi, paroli faqat o'ziga ko'rinadi. Boshqa adminlar adminlarni tahrirlay oladi, lekin o'chira olmaydi." },
+    { n: 24, d: "2026-11-28", note: "Asosiy (ideal) admin: login admin. Uni hech kim o'chira olmaydi; boshqa adminlarni o'chirish va parolini almashtirish faqat unga ruxsat." },
     { n: 23, d: "2026-10-19", note: "Surat oynasi va Bonus/jarima jadvali: bugun kelmagan bo'lsa qizil \"Hali ishda emas\", kelgan bo'lsa kelish vaqti va ketish (yoki chiziqcha)." },
     { n: 22, d: "2026-10-19", note: "Surat oynasida va Bonus/jarima jadvalida dam olish kuni qizil yozuvda ko'rsatiladi." },
     { n: 21, d: "2026-10-19", note: "Bonus va jarimalar va Xodimlar: xodim surati bosilsa kattalashadi; ism, lavozim, jadval va kelish/ketish vaqti ko'rinadi." },
@@ -14820,7 +15012,7 @@ DIQQAT: bu filialga ${employeeCount} ta xodim biriktirilgan. O'chirilsa, ular he
   }
 
   // src/ui/appEntry.js
-  var BUILD_STAMP = "2026-10-19 15:20";
+  var BUILD_STAMP = "2026-11-28 11:00";
   console.log("Den Aroma build: " + BUILD_STAMP);
   var buildTag = document.createElement("div");
   buildTag.textContent = APP_CHANGELOG[0].n + "-versiya \u00b7 " + BUILD_STAMP;
