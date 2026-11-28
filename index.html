@@ -1031,7 +1031,7 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
         <button class="btn btn-secondary" type="button" id="btnBranchUseCurrent" style="margin-left:6px;">📍 Hozirgi joylashuv</button>
         <div class="form-row" style="margin-top:12px;"><label>Kenglik (lat)</label><input type="text" id="branchLat" /></div>
         <div class="form-row"><label>Uzunlik (lng)</label><input type="text" id="branchLng" /></div>
-        <div class="form-row"><label id="branchRadiusLabel">Radius (metr)</label><input type="number" id="branchRadius" min="20" max="1000" step="10" value="200" /></div>
+        <div class="form-row"><label id="branchRadiusLabel">Radius (metr)</label><input type="number" id="branchRadius" min="20" max="5000" step="10" value="200" /></div>
         <p class="form-error" id="branchError" style="white-space:pre-line;"></p>
         <p class="muted" id="branchStatus" style="white-space:pre-line; font-size:12px;"></p>
         <button class="btn btn-primary" id="btnBranchSave">Saqlash</button>
@@ -1135,7 +1135,7 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
         </p>
         <div class="form-row"><label>Kenglik (latitude)</label><input type="text" id="geofenceLat" placeholder="41.311081" /></div>
         <div class="form-row"><label>Uzunlik (longitude)</label><input type="text" id="geofenceLng" placeholder="69.240562" /></div>
-        <div class="form-row"><label id="geofenceRadiusLabel">Ruxsat etilgan radius (metr) — 20 dan 1000 gacha</label><input type="number" id="geofenceRadius" min="20" max="1000" step="10" /></div>
+        <div class="form-row"><label id="geofenceRadiusLabel">Ruxsat etilgan radius (metr) — 20 dan 5000 gacha</label><input type="number" id="geofenceRadius" min="20" max="5000" step="10" /></div>
         <label style="display:block; margin:6px 0 10px;">
           <input type="checkbox" id="geofenceSoftFail" /> Joylashuvni aniqlab bo'lmasa ham kiritilsin
         </label>
@@ -1738,7 +1738,7 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
         brand_color: "#006636"
       };
       GEOFENCE_MIN_RADIUS_M = 20;
-      GEOFENCE_MAX_RADIUS_M = 1e3;
+      GEOFENCE_MAX_RADIUS_M = 5e3; // 28.11.2026 so'rovi: 1000 dan 5000 metrga
       STRICT_LOCATION_MAX_ACCURACY_M = 50;
       MIN_PASSWORD_LENGTH = 4;
       MIN_PASSWORD_MESSAGE = `Parol kamida ${MIN_PASSWORD_LENGTH} ta belgidan iborat bo'lishi kerak.`;
@@ -6455,10 +6455,10 @@ Eng yaqini: ${nearest.branch.name} \u2014 ~${nearest.distanceM} metr (ruxsat: ${
     const radius = Number(g.radiusM);
     const masofa = Number(g.distanceM);
     const aniq = Number.isFinite(accuracy) && accuracy <= STRICT_LOCATION_MAX_ACCURACY_M;
-    const doiraIchida = Number.isFinite(accuracy) && Number.isFinite(radius) && Number.isFinite(masofa) && accuracy <= 500 && masofa + accuracy <= radius + STRICT_LOCATION_MAX_ACCURACY_M;
+    const doiraIchida = Number.isFinite(accuracy) && Number.isFinite(radius) && Number.isFinite(masofa) && accuracy <= GEOFENCE_MAX_RADIUS_M && masofa + accuracy <= radius + STRICT_LOCATION_MAX_ACCURACY_M;
     if (!aniq && !doiraIchida) {
       const kerakRadius = Number.isFinite(masofa) && Number.isFinite(accuracy) ? Math.ceil((masofa + accuracy - STRICT_LOCATION_MAX_ACCURACY_M) / 10) * 10 : null;
-      const radiusMaslahat = kerakRadius != null && accuracy <= 500 && kerakRadius <= GEOFENCE_MAX_RADIUS_M ? `
+      const radiusMaslahat = kerakRadius != null && accuracy <= GEOFENCE_MAX_RADIUS_M && kerakRadius <= GEOFENCE_MAX_RADIUS_M ? `
 \u2022 yoki administrator filial radiusini kamida ${Math.max(kerakRadius, GEOFENCE_MIN_RADIUS_M)} metr qilsin` : "";
       return {
         allowed: false,
@@ -12081,7 +12081,7 @@ Qabul qilinadi: Google Maps / Yandex / 2GIS havolasi, oddiy "41.311081, 69.24056
         return;
       }
       if (radius > GEOFENCE_MAX_RADIUS_M) {
-        errorEl.textContent = `Radius ${GEOFENCE_MAX_RADIUS_M} metrdan (1 km) oshmasligi kerak. Siz ${radius} metr kiritdingiz.`;
+        errorEl.textContent = `Radius ${GEOFENCE_MAX_RADIUS_M} metrdan oshmasligi kerak. Siz ${radius} metr kiritdingiz.`;
         return;
       }
     }
@@ -14875,6 +14875,17 @@ Baribir saqlansinmi?`,
       errorEl.textContent = `Bu nuqta "${overlap.name}" filiali bilan deyarli bir xil joyda (30 metrdan yaqin). Koordinatani tekshiring.`;
       return;
     }
+    if (radius > 1e3) {
+      const kattaOk = await confirmDialog({
+        title: "Katta radius",
+        message: `Radius ${radius} metr (${(radius / 1e3).toFixed(1)} km). Filialdan shu masofagacha bo'lgan HAR QANDAY joydan kelish/ketishni belgilash mumkin bo'ladi.
+
+Saqlansinmi?`,
+        okText: "Ha, saqlansin",
+        cancelText: "Bekor qilish"
+      });
+      if (!kattaOk) return;
+    }
     if (!_editingId2 && !_branches2.length) {
       const davomEtish = await confirmDialog({
         title: "Diqqat \u2014 muhim o'zgarish",
@@ -15189,6 +15200,7 @@ Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan alma
   // Versiyalar tarixi. Har safar yangi versiya chiqarilganda SHU RO'YXATGA
   // eng tepaga yangi qator qo'shiladi (n - ketma-ket raqam).
   var APP_CHANGELOG = [
+    { n: 30, d: "2026-11-28", note: "Filial (va joylashuv qulfi) radiusi endi 5000 metrgacha." },
     { n: 29, d: "2026-11-28", note: "Qattiq nazoratdagi xodim: GPS'siz kompyuterda ham xatolik doirasi filial ichida bo'lsa o'tadi; rad etilsa aniq yechim yoziladi." },
     { n: 28, d: "2026-11-28", note: "Rad etilgan kirishdan keyin kiosk to'xtab qolmaydi. Joylashuv har tekshiruvda yangidan o'lchanadi. Joylashuv: Google joy belgisi (pin) to'g'ri o'qiladi, Yandex/2GIS/OSM/gradus/vergulli raqamlar; noaniq GPS uchun aniq xabar; admin tugmalari har safar yangidan o'lchaydi." },
     { n: 27, d: "2026-11-28", note: "Filial koordinatasi tekshiriladi (noto'g'ri raqam saqlanmaydi), havola qo'yilsa koordinata o'zi to'ladi, xaritada ko'rish havolasi. Noto'g'ri koordinatali filial ro'yxatda qizil belgilanadi." },
@@ -15258,7 +15270,7 @@ Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan alma
   }
 
   // src/ui/appEntry.js
-  var BUILD_STAMP = "2026-11-28 18:30";
+  var BUILD_STAMP = "2026-11-28 18:50";
   console.log("Den Aroma build: " + BUILD_STAMP);
   var buildTag = document.createElement("div");
   buildTag.textContent = APP_CHANGELOG[0].n + "-versiya \u00b7 " + BUILD_STAMP;
