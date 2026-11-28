@@ -1278,8 +1278,9 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
       <p class="muted" style="font-size:12px; margin-top:10px;">
         <b>Eslatma:</b> "Super Admin" roli bo'lgan admin oddiy bo'limlarni
         ptichkasiz ham ko'raveradi — bu rolning o'zidan keladi.
-        <b>Xavfsizlik paneli</b>, <b>Maosh paneli</b> va <b>Adminlarni o'chirish</b>
+        <b>Xavfsizlik paneli</b>, <b>Maosh paneli</b> va <b>Bonus/jarima</b>
         esa bundan mustasno: ular faqat shu yerda ataylab belgilansa beriladi.
+        Adminlarni o'chirish faqat asosiy adminga (admin) ruxsat etilgan.
         Xodimlarga faqat "Istalgan joydan kira olish" tegishli.
       </p>
     </section>
@@ -2380,7 +2381,11 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
             uid = (await createUserWithEmailAndPassword(secondaryAuth, IDEAL_ADMIN_EMAIL, IDEAL_ADMIN_PASSWORD)).user.uid;
           } catch (err) {
             if (err && err.code === "auth/email-already-in-use") {
-              uid = (await signInWithEmailAndPassword(secondaryAuth, IDEAL_ADMIN_EMAIL, IDEAL_ADMIN_PASSWORD)).user.uid;
+              try {
+                uid = (await signInWithEmailAndPassword(secondaryAuth, IDEAL_ADMIN_EMAIL, IDEAL_ADMIN_PASSWORD)).user.uid;
+              } catch (err2) {
+                throw new Error(`Firebase Authentication'da "${IDEAL_ADMIN_EMAIL}" hisobi bor, lekin paroli ${IDEAL_ADMIN_PASSWORD} emas. Firebase Console > Authentication > Users bo'limidan shu hisobni o'chiring va dasturga qayta kiring - asosiy admin qaytadan yaratiladi.`);
+              }
             } else {
               throw err;
             }
@@ -5932,7 +5937,7 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     return "Joylashuvni aniqlab bo'lmadi. Telefon/kompyuterda joylashuv (GPS) va internet yoqilganini tekshiring.";
   }
   function isShortMapLink(text) {
-    return /(maps\.app\.goo\.gl|goo\.gl\/maps|yandex\.\w+\/maps\/-\/)/i.test(String(text || ""));
+    return /(maps\.app\.goo\.gl|goo\.gl\/maps|yandex\.\w+\/maps\/-\/|go\.2gis\.com)/i.test(String(text || ""));
   }
   function parseDmsPair(text) {
     const raw = String(text || "");
@@ -5964,42 +5969,92 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
   function validPair(lat, lng) {
     return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && !(lat === 0 && lng === 0);
   }
+  // 28.11.2026 so'rovi: koordinata xato kiritilsa (masalan, kenglikka 1000
+  // yozilsa) dastur uni saqlab qo'yardi va masofa butunlay noto'g'ri
+  // hisoblanardi - joyida turgan xodim ham "hududda emassiz" bo'lardi.
+  // Endi har bir koordinata shu yerda tekshiriladi.
+  function coordProblem(lat, lng) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return "Kenglik va uzunlik raqam bo'lishi kerak (masalan: 40.727048 va 72.375820).";
+    if (Math.abs(lat) > 90) return `Kenglik (lat) -90 dan 90 gacha bo'ladi, siz ${lat} yozdingiz. O'zbekistonda u taxminan 37 dan 46 gacha (masalan: 40.727048).`;
+    if (Math.abs(lng) > 180) return `Uzunlik (lng) -180 dan 180 gacha bo'ladi, siz ${lng} yozdingiz. O'zbekistonda u taxminan 55 dan 74 gacha (masalan: 72.375820).`;
+    if (lat === 0 && lng === 0) return "Koordinata 0, 0 bo'lishi mumkin emas.";
+    return null;
+  }
+  function insideUzbekistan(lat, lng) {
+    return lat >= 37 && lat <= 46 && lng >= 55 && lng <= 74;
+  }
+  function validBranchCoords(b) {
+    if (!b || b.lat === null || b.lat === void 0 || b.lat === "" || b.lng === null || b.lng === void 0 || b.lng === "") return false;
+    return coordProblem(Number(b.lat), Number(b.lng)) === null;
+  }
+  function mapLinkHtml(lat, lng) {
+    return `<a href="https://www.google.com/maps?q=${Number(lat).toFixed(6)},${Number(lng).toFixed(6)}" target="_blank" rel="noopener">\u{1F5FA} Xaritada ko'rish</a>`;
+  }
   function parseLocationLink(text) {
-    const raw = String(text || "").trim();
+    let raw = String(text || "").trim();
     if (!raw) return null;
+    // %2C, %5B kabi kodlangan belgilarni ochamiz (Yandex/2GIS/Google).
+    try {
+      raw = decodeURIComponent(raw.replace(/\+/g, " "));
+    } catch (err) {
+    }
     const lngFirst = /(yandex\.|2gis\.)/i.test(raw);
     const num = "(-?\\d{1,3}(?:\\.\\d+)?)";
-    let m = new RegExp(`[@/]${num}\\s*,\\s*${num}`).exec(raw);
-    if (m && !lngFirst) {
-      const lat = Number(m[1]), lng = Number(m[2]);
-      if (validPair(lat, lng)) return { lat, lng, source: "google" };
-    }
+    const tayyor = (lat, lng, source) => validPair(lat, lng) ? { lat: Math.round(lat * 1e7) / 1e7, lng: Math.round(lng * 1e7) / 1e7, source } : null;
+    let m, r;
+    // 1) Google: joy BELGISI (!3d..!4d..). Havoladagi "@" esa faqat xarita
+    //    markazi - joydan 100-300 metr chetda bo'lishi mumkin. Shuning
+    //    uchun belgi har doim birinchi.
     m = new RegExp(`!3d${num}!4d${num}`).exec(raw);
-    if (m) {
-      const lat = Number(m[1]), lng = Number(m[2]);
-      if (validPair(lat, lng)) return { lat, lng, source: "google" };
-    }
-    m = new RegExp(`[?&](?:q|query|ll|sll|m|center)=${num}(?:%2C|,)\\s*${num}`, "i").exec(raw);
+    if (m && (r = tayyor(Number(m[1]), Number(m[2]), "google (joy belgisi)"))) return r;
+    // 2) Yandex: belgi (pt=uzunlik,kenglik yoki whatshere[point]=...).
+    m = new RegExp(`(?:[?&]pt=|whatshere\\[point\\]=)${num}\\s*,\\s*${num}`, "i").exec(raw);
+    if (m && (r = tayyor(Number(m[2]), Number(m[1]), "yandex (belgi)"))) return r;
+    // 3) OpenStreetMap: mlat / mlon.
+    m = new RegExp(`mlat=${num}[^#]*?mlon=${num}`, "i").exec(raw);
+    if (m && (r = tayyor(Number(m[1]), Number(m[2]), "openstreetmap"))) return r;
+    // 4) geo:kenglik,uzunlik
+    m = new RegExp(`^geo:${num}\\s*,\\s*${num}`, "i").exec(raw);
+    if (m && (r = tayyor(Number(m[1]), Number(m[2]), "geo"))) return r;
+    // 5) q= / query= / ll= / sll= / center= / m= (Yandex va 2GIS'da uzunlik birinchi).
+    m = new RegExp(`[?&](?:q|query|ll|sll|center|m|daddr|destination)=(?:loc:)?${num}\\s*,\\s*${num}`, "i").exec(raw);
     if (m) {
       let lat = Number(m[1]), lng = Number(m[2]);
       if (lngFirst) [lat, lng] = [lng, lat];
-      if (validPair(lat, lng)) return { lat, lng, source: lngFirst ? "yandex/2gis" : "google" };
+      if (r = tayyor(lat, lng, lngFirst ? "yandex/2gis" : "google")) return r;
     }
+    // 6) /kenglik,uzunlik yoki @kenglik,uzunlik (Google yo'nalish / markaz;
+    //    2GIS'da /geo/uzunlik,kenglik).
+    m = new RegExp(`[@/]${num}\\s*,\\s*${num}`).exec(raw);
+    if (m) {
+      let lat = Number(m[1]), lng = Number(m[2]);
+      if (lngFirst) [lat, lng] = [lng, lat];
+      const markaz = !lngFirst && raw.charAt(m.index) === "@";
+      if (r = tayyor(lat, lng, lngFirst ? "yandex/2gis" : markaz ? "google (xarita markazi)" : "google")) return r;
+    }
+    // 7) Gradus: 40°43'37.4"N 72°22'32.9"E
     const dms = parseDmsPair(raw);
     if (dms) return dms;
-    m = new RegExp(`^${num}\\s*[,;\\s]\\s*${num}`).exec(raw);
+    // 8) Faqat raqamlar: "40.727048, 72.375820", "40.727048 72.375820",
+    //    vergulli kasr "40,727048, 72,375820" yoki "40,727048 72,375820".
+    m = /^\s*(-?\d{1,3}),(\d+)\s*[;,\s]\s*(-?\d{1,3}),(\d+)\s*$/.exec(raw);
+    if (m && (r = tayyor(Number(`${m[1]}.${m[2]}`), Number(`${m[3]}.${m[4]}`), "raqam"))) return r;
+    m = new RegExp(`^\\s*${num}\\s*[,;\\s]\\s*${num}\\s*$`).exec(raw);
     if (m) {
       let lat = Number(m[1]), lng = Number(m[2]);
-      if (lngFirst) [lat, lng] = [lng, lat];
       if (Math.abs(lat) > 90 && Math.abs(lng) <= 90) [lat, lng] = [lng, lat];
-      if (validPair(lat, lng)) return { lat, lng, source: "raqam" };
+      // Teskari yozilgan bo'lsa (uzunlik, kenglik) - O'zbekiston hududiga
+      // qarab to'g'rilaymiz.
+      if (!insideUzbekistan(lat, lng) && insideUzbekistan(lng, lat)) [lat, lng] = [lng, lat];
+      if (r = tayyor(lat, lng, "raqam")) return r;
     }
-    const all = raw.match(/-?\d{1,3}\.\d{3,}/g);
+    // 9) Oxirgi chora: matndagi birinchi ikki aniq kasr son.
+    const all = raw.match(/-?\d{1,3}\.\d{4,}/g);
     if (all && all.length >= 2) {
       let lat = Number(all[0]), lng = Number(all[1]);
       if (lngFirst) [lat, lng] = [lng, lat];
       if (Math.abs(lat) > 90 && Math.abs(lng) <= 90) [lat, lng] = [lng, lat];
-      if (validPair(lat, lng)) return { lat, lng, source: "taxminiy" };
+      if (r = tayyor(lat, lng, "taxminiy")) return r;
     }
     return null;
   }
@@ -6027,13 +6082,18 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
   var JOY_KESH_MS = 6e4;
   var _oxirgiJoy = null;
   var _oxirgiJoyVaqti = 0;
-  function getBestPosition({ maxWaitMs = 6e3, targetAccuracyM = 20 } = {}) {
+  // fresh: true - eslab qolingan o'lchovni ishlatmay, hozir qaytadan
+  // o'lchash (admin "Hozirgi joylashuv" / "Tekshirish" tugmalari uchun).
+  // 28.11.2026: faqat aniq (100 metrgacha) o'lchov eslab qolinadi -
+  // noaniq o'lchov keyingi xodimlarga ham "hududda emassiz" bermasin.
+  var ESLAB_QOLISH_ANIQLIK_M = 100;
+  function getBestPosition({ maxWaitMs = 6e3, targetAccuracyM = 20, fresh = false } = {}) {
     return new Promise((resolve, reject) => {
       if (!navigator.geolocation) {
         reject(new Error(isFilePage() ? describeGeoError({ code: 1 }) : "Bu brauzer joylashuvni aniqlashni qo'llab-quvvatlamaydi."));
         return;
       }
-      if (_oxirgiJoy && Date.now() - _oxirgiJoyVaqti < JOY_KESH_MS) {
+      if (!fresh && _oxirgiJoy && Date.now() - _oxirgiJoyVaqti < JOY_KESH_MS) {
         resolve(_oxirgiJoy);
         return;
       }
@@ -6046,8 +6106,12 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
         if (watchId !== null) navigator.geolocation.clearWatch(watchId);
         clearTimeout(timer2);
         if (best) {
-          _oxirgiJoy = best;
-          _oxirgiJoyVaqti = Date.now();
+          if (best.accuracy <= ESLAB_QOLISH_ANIQLIK_M) {
+            _oxirgiJoy = best;
+            _oxirgiJoyVaqti = Date.now();
+          } else {
+            _oxirgiJoy = null;
+          }
           resolve(best);
         } else {
           reject(err || new Error(describeGeoError({ code: 3 })));
@@ -6203,10 +6267,11 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     ]);
     const latNum = Number(lat);
     const lngNum = Number(lng);
+    const togri = lat !== "" && lng !== "" && lat != null && lng != null && coordProblem(latNum, lngNum) === null;
     return {
       enabled: Number(enabled) === 1,
-      lat: Number.isFinite(latNum) && lat !== "" ? latNum : null,
-      lng: Number.isFinite(lngNum) && lng !== "" ? lngNum : null,
+      lat: togri ? latNum : null,
+      lng: togri ? lngNum : null,
       radiusM: clampRadius(radius),
       softFail: Number(softFail) === 1
     };
@@ -6219,7 +6284,9 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     }
     let position;
     try {
-      position = await getBestPosition({ maxWaitMs: 10e3, targetAccuracyM: 30 });
+      // 28.11.2026: har safar YANGIDAN o'lchanadi - eslab qolingan joy
+      // boshqa joyga ko'chgan qurilmaga noto'g'ri natija bermasin.
+      position = await getBestPosition({ maxWaitMs: 10e3, targetAccuracyM: 30, fresh: true });
     } catch (err) {
       return {
         allowed: cfg.softFail === true,
@@ -6236,9 +6303,14 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
       cfg.radiusM + Math.min(position.accuracy || 0, 150)
     );
     const allowed = distanceM <= effectiveRadius;
+    if (!allowed) _oxirgiJoy = null;
+    const noaniq = !allowed && position.accuracy > NOANIQ_M;
     return {
       allowed,
-      reason: allowed ? null : `Siz ish joyidan tashqaridasiz.
+      lowAccuracy: noaniq,
+      reason: allowed ? null : noaniq ? `Qurilma joylashuvni aniq topa olmadi (xatolik \xB1${position.accuracy} metr). Ish joyigacha ~${distanceM} metr ko'rsatildi.
+
+Telefonda GPS (Joylashuv) yoqilganini tekshiring va qayta urinib ko'ring.` : `Siz ish joyidan tashqaridasiz.
 Masofa: ~${distanceM} metr (ruxsat: ${cfg.radiusM} metr).`,
       distanceM,
       radiusM: cfg.radiusM,
@@ -6247,11 +6319,13 @@ Masofa: ~${distanceM} metr (ruxsat: ${cfg.radiusM} metr).`,
       lng: position.lng
     };
   }
+  // Shundan katta xatolik bilan o'lchangan joy "noaniq" hisoblanadi.
+  var NOANIQ_M = 150;
   function matchBranchesForPosition(branches, position) {
     const matches = [];
     for (const branch of branches) {
       const lat = Number(branch.lat), lng = Number(branch.lng);
-      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      if (!validBranchCoords(branch)) continue;
       const radius = clampRadius(branch.radiusM);
       const distanceM = haversineMeters(lat, lng, position.lat, position.lng);
       const effectiveRadius = Math.min(
@@ -6276,15 +6350,30 @@ Masofa: ~${distanceM} metr (ruxsat: ${cfg.radiusM} metr).`,
       console.warn("Filiallar zaxira nusxadan olindi:", zaxira.length);
       branches = zaxira;
     }
-    const usable = branches.filter(
-      (b) => Number.isFinite(Number(b.lat)) && Number.isFinite(Number(b.lng))
-    );
-    if (!usable.length) return { hasBranches: false };
+    // Koordinatasi noto'g'ri filial hisobga olinmaydi (masofa bema'ni
+    // chiqardi). Hammasi noto'g'ri bo'lsa - qulf ochilib ketmaydi, aniq
+    // sabab ko'rsatiladi.
+    const usable = branches.filter(validBranchCoords);
+    if (!usable.length) {
+      const broken = branches.filter((b) => !validBranchCoords(b));
+      if (broken.length) {
+        return {
+          hasBranches: true,
+          allowed: false,
+          misconfigured: true,
+          reason: `Filial joylashuvi noto'g'ri kiritilgan (${broken.map((b) => b.name || "nomsiz").join(", ")}).
+Administrator Filiallar bo'limida \u270F\uFE0F tugmasi orqali koordinatani tuzatishi kerak.`
+        };
+      }
+      return { hasBranches: false };
+    }
     let position;
     try {
       // 02.10.2026: 6 soniya kompyuterlar uchun kam edi - Wi-Fi orqali
       // aniqlash sekinroq. 10 soniya kutamiz.
-      position = await getBestPosition({ maxWaitMs: 10e3, targetAccuracyM: 30 });
+      // 28.11.2026: har safar YANGIDAN o'lchanadi - eslab qolingan joy
+      // boshqa joyga ko'chgan qurilmaga noto'g'ri natija bermasin.
+      position = await getBestPosition({ maxWaitMs: 10e3, targetAccuracyM: 30, fresh: true });
     } catch (err) {
       return { hasBranches: true, allowed: false, unavailable: true, reason: err.message };
     }
@@ -6300,6 +6389,28 @@ Masofa: ~${distanceM} metr (ruxsat: ${cfg.radiusM} metr).`,
       };
     }
     const nearest = matches[0];
+    // Rad etildi - eslab qolingan joyni o'chiramiz: odam filialga yetib
+    // kelib qayta urinsa, joy qaytadan o'lchansin.
+    _oxirgiJoy = null;
+    // Qurilma joyini noaniq topgan bo'lsa (masalan, GPS'siz kompyuter) -
+    // "hududda emassiz" emas, haqiqiy sababni aytamiz.
+    if (position.accuracy > NOANIQ_M) {
+      return {
+        hasBranches: true,
+        allowed: false,
+        lowAccuracy: true,
+        lat: position.lat,
+        lng: position.lng,
+        branchName: nearest && nearest.branch ? nearest.branch.name : "",
+        nearest: nearest ? nearest.branch : null,
+        distanceM: nearest ? nearest.distanceM : null,
+        accuracyM: position.accuracy,
+        reason: `Qurilma joylashuvni aniq topa olmadi (xatolik \xB1${position.accuracy} metr), shuning uchun filial hududida ekaningizni tasdiqlab bo'lmadi.` + (nearest ? `
+Eng yaqin filial: ${nearest.branch.name} \u2014 ~${nearest.distanceM} metr.` : "") + `
+
+Telefonda GPS (Joylashuv) yoqilganini tekshiring, deraza yoki eshikka yaqinroq turib qayta urinib ko'ring. Kompyuterda Wi-Fi yoqilgan bo'lsin.`
+      };
+    }
     return {
       hasBranches: true,
       allowed: false,
@@ -8079,7 +8190,7 @@ Qattiq nazorat yoqilgan \u2014 faqat o'z ish joyingizda belgilana oladi.`
       // Ish joyidan 2 km dan uzoqda urinish - bu adashish emas. Yashirin
       // rasmga olinadi va Xavfsizlik bo'limiga tushadi. Kutib turmaymiz,
       // chunki ekranda xabar darhol chiqishi kerak.
-      if (branchResult.distanceM != null && branchResult.distanceM > UZOQ_URINISH_M) {
+      if (branchResult.distanceM != null && branchResult.distanceM > UZOQ_URINISH_M && !branchResult.lowAccuracy) {
         buzishUrinishiniYoz(db, branchResult).catch(
           (err) => console.error("Yashirin yozuv:", err)
         );
@@ -8106,7 +8217,7 @@ Qattiq nazorat yoqilgan \u2014 faqat o'z ish joyingizda belgilana oladi.`
       distanceM: geo.distanceM != null ? geo.distanceM : null,
       branch: null
     };
-    if (!geo.allowed && geo.distanceM != null && geo.distanceM > UZOQ_URINISH_M) {
+    if (!geo.allowed && geo.distanceM != null && geo.distanceM > UZOQ_URINISH_M && !geo.lowAccuracy) {
       buzishUrinishiniYoz(db, geo).catch((err) => console.error("Yashirin yozuv:", err));
     }
     return {
@@ -8414,7 +8525,7 @@ ${branchNote}` : branchNote;
       }
       return {
         allowed: false,
-        reason: "\u{1F512} Joylashuv qulflangan.\n\nSiz ish joyidan tashqaridasiz."
+        reason: "\u{1F512} Joylashuv qulflangan.\n\n" + (geo.reason || "Siz ish joyidan tashqaridasiz.")
       };
     } catch (err) {
       console.error("Login geofence check failed:", err);
@@ -8501,6 +8612,15 @@ ${branchNote}` : branchNote;
         if (typeof db.signOutCurrentUser === "function") await db.signOutCurrentUser();
       } catch (err) {
         console.error("Sign-out after a refused login failed:", err);
+      }
+      // 28.11.2026: chiqishdan keyin kioskning o'z (anonim) sessiyasini
+      // darhol tiklaymiz - aks holda rad etilgan bitta urinishdan keyin
+      // sahifa yangilanmaguncha kiosk "Ruxsat yo'q" deb to'xtab qolardi.
+      try {
+        kioskSessiyaVada = db.ensureKioskSession();
+        await vaqtBilanCheklash(kioskSessiyaVada, 8e3);
+      } catch (err) {
+        console.error("Kiosk sessiyasini tiklab bo'lmadi:", err);
       }
       passwordInput.value = "";
       errorEl.style.color = "";
@@ -11771,6 +11891,20 @@ ${bothCount} ta kun ikkala ro'yxatda ham belgilangan edi \u2014 ular DAM KUNI bo
       el2.textContent = "\u274C Sahifa himoyalanmagan manzildan (http://) ochilgan \u2014 brauzer joylashuvni bermaydi. Havolani https:// bilan oching.";
       return;
     }
+    let filialBor = false;
+    try {
+      filialBor = (await _db7.listBranches({ activeOnly: true })).length > 0;
+    } catch (err) {
+    }
+    const izoh = filialBor ? "\n\n\u26A0\uFE0F Filiallar qo'shilgan \u2014 bu qulf HISOBGA OLINMAYDI. Joylashuv endi faqat \"Filiallar\" bo'limidan boshqariladi." : "";
+    await renderGeoDiagnosticsInner();
+    if (izoh) {
+      el2.textContent += izoh;
+      el2.style.color = "var(--shifoat-red-dark)";
+    }
+  }
+  async function renderGeoDiagnosticsInner() {
+    const el2 = document.getElementById("geofenceDiag");
     const state = await geoPermissionState();
     if (state === "denied") {
       el2.style.color = "var(--shifoat-red-dark)";
@@ -11796,7 +11930,7 @@ ${bothCount} ta kun ikkala ro'yxatda ham belgilangan edi \u2014 ular DAM KUNI bo
     btn.disabled = true;
     btn.textContent = "Aniqlanmoqda\u2026";
     try {
-      const pos = await getBestPosition({ maxWaitMs: 8e3, targetAccuracyM: 15 });
+      const pos = await getBestPosition({ maxWaitMs: 8e3, targetAccuracyM: 15, fresh: true });
       const prevLat = Number(document.getElementById("geofenceLat").value);
       const prevLng = Number(document.getElementById("geofenceLng").value);
       document.getElementById("geofenceLat").value = pos.lat.toFixed(6);
@@ -11897,7 +12031,7 @@ Qabul qilinadi: Google Maps / Yandex / 2GIS havolasi, oddiy "41.311081, 69.24056
     }
     statusEl.textContent = "Tekshirilmoqda\u2026";
     try {
-      const pos = await getBestPosition({ maxWaitMs: 8e3, targetAccuracyM: 15 });
+      const pos = await getBestPosition({ maxWaitMs: 8e3, targetAccuracyM: 15, fresh: true });
       const distance2 = haversineMeters(lat, lng, pos.lat, pos.lng);
       const radius = Number(document.getElementById("geofenceRadius").value) || 200;
       statusEl.textContent = `Siz belgilangan nuqtadan ~${distance2} metr uzoqdasiz (ruxsat: ${radius} metr, GPS aniqligi ~${pos.accuracy} metr). ` + (distance2 <= radius + Math.min(pos.accuracy, 150) ? "\u2705 Hudud ichida." : "\u274C Hududdan tashqarida.");
@@ -11917,6 +12051,11 @@ Qabul qilinadi: Google Maps / Yandex / 2GIS havolasi, oddiy "41.311081, 69.24056
     if (enabled) {
       if (!latRaw || !lngRaw || !Number.isFinite(Number(latRaw)) || !Number.isFinite(Number(lngRaw))) {
         errorEl.textContent = "Qulfni yoqish uchun avval manzil (kenglik va uzunlik) belgilanishi shart.";
+        return;
+      }
+      const muammo = coordProblem(Number(latRaw), Number(lngRaw));
+      if (muammo) {
+        errorEl.textContent = muammo;
         return;
       }
       if (!Number.isFinite(radius) || radius < GEOFENCE_MIN_RADIUS_M) {
@@ -14453,13 +14592,40 @@ Agar bu 'Ruxsat yo'q' bo'lsa \u2014 Firebase Console > Firestore > Rules bo'limi
     radiusInput.max = GEOFENCE_MAX_RADIUS_M;
     document.getElementById("branchRadiusLabel").textContent = `Radius (metr) \u2014 ${GEOFENCE_MIN_RADIUS_M} dan ${GEOFENCE_MAX_RADIUS_M} gacha`;
     document.getElementById("btnGeoTest").addEventListener("click", onGeoTest);
+    // 28.11.2026: havola qo'yilishi bilan kenglik/uzunlik O'ZI to'ladi
+    // ("Havoladan olish"ni bosish esdan chiqsa ham).
+    const linkInput = document.getElementById("branchLink");
+    const avtoHavola = () => {
+      const t = linkInput.value.trim();
+      if (!t || isShortMapLink(t)) return;
+      const p = parseLocationLink(t);
+      if (!p) return;
+      fillBranchCoords(p.lat, p.lng, "Havoladan olindi", p.source);
+    };
+    linkInput.addEventListener("input", avtoHavola);
+    linkInput.addEventListener("change", avtoHavola);
+    // Kenglik maydoniga "40.727048, 72.375820" ko'rinishida juftlik
+    // qo'yilsa - ikkiga ajratib, ikkala maydonga yoziladi.
+    const latInput = document.getElementById("branchLat");
+    latInput.addEventListener("input", () => {
+      const m = /^\s*(-?\d{1,3}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)\s*$/.exec(latInput.value);
+      if (m && coordProblem(Number(m[1]), Number(m[2])) === null) fillBranchCoords(Number(m[1]), Number(m[2]), "Ajratib yozildi");
+    });
+  }
+  function fillBranchCoords(lat, lng, sarlavha, manba) {
+    document.getElementById("branchLat").value = lat.toFixed(6);
+    document.getElementById("branchLng").value = lng.toFixed(6);
+    document.getElementById("branchError").textContent = "";
+    const ogoh = insideUzbekistan(lat, lng) ? "" : " \u26A0\uFE0F Bu nuqta O'zbekistondan tashqarida \u2014 tekshiring!";
+    const markazOgoh = manba && /markazi/.test(manba) ? `<br>\u26A0\uFE0F Bu havolada joy belgisi yo'q \u2014 xaritaning markazi olindi, u binodan 100-300 metr chetda bo'lishi mumkin. "Xaritada ko'rish"ni bosib tekshiring. Aniqrog'i: Google Maps'da binoni barmoq bilan bosib turing va chiqqan raqamlarni (masalan 40.727048, 72.375820) shu yerga qo'ying.` : "";
+    document.getElementById("branchStatus").innerHTML = `${escapeHtml(sarlavha)}: <b>${lat.toFixed(6)}, ${lng.toFixed(6)}</b> \u2014 ${mapLinkHtml(lat, lng)}${ogoh}${markazOgoh}`;
   }
   async function onGeoTest() {
     const out = document.getElementById("geoTestOut");
     out.textContent = "Aniqlanmoqda\u2026 (12 soniyagacha kutilishi mumkin)";
     let pos;
     try {
-      pos = await getBestPosition({ maxWaitMs: 12e3, targetAccuracyM: 30 });
+      pos = await getBestPosition({ maxWaitMs: 12e3, targetAccuracyM: 30, fresh: true });
     } catch (err) {
       out.textContent = `\u274C Joylashuv aniqlanmadi.
 ${err.message}
@@ -14468,18 +14634,21 @@ Kompyuterda bu ko'p uchraydi: GPS yo'q, Wi-Fi ham o'chiq bo'lsa brauzer joyni um
       return;
     }
     const branches = await _db12.listBranches({ activeOnly: true }).catch(() => []);
-    const qatorlar = branches.filter((b) => Number.isFinite(Number(b.lat)) && Number.isFinite(Number(b.lng))).map((b) => {
+    const buzuq = branches.filter((b) => !validBranchCoords(b)).map((b) => `  \u2022 ${b.name}: \u26A0\uFE0F koordinatasi noto'g'ri (${b.lat}, ${b.lng}) \u2014 tuzating`);
+    const qatorlar = branches.filter(validBranchCoords).map((b) => {
       const d = Math.round(haversineMeters(Number(b.lat), Number(b.lng), pos.lat, pos.lng));
       const r = clampRadius(b.radiusM);
       return `  \u2022 ${b.name}: ~${d} metr (ruxsat ${r} m) \u2014 ${d <= r + Math.min(pos.accuracy || 0, 150) ? "ICHIDA \u2705" : "TASHQARIDA \u274C"}`;
     });
-    out.textContent = [
-      `Koordinata: ${pos.lat.toFixed(6)}, ${pos.lng.toFixed(6)}`,
-      `Xatolik: \u00B1${pos.accuracy} metr` + (pos.accuracy > 200 ? "  \u2014 bu juda katta, qurilmada GPS yo'q" : ""),
-      "",
-      qatorlar.length ? "Filiallargacha masofa:" : "Filial qo'shilmagan.",
-      ...qatorlar
-    ].join("\n");
+    const baho = pos.accuracy <= 30 ? "\u2705 aniq" : pos.accuracy <= NOANIQ_M ? "\u{1F7E1} o'rtacha" : "\u274C noaniq \u2014 bu qurilmada GPS yo'q yoki signal yomon, xodimlar o'tmasligi mumkin";
+    out.innerHTML = escapeHtml([
+      `Qurilma joyi: ${pos.lat.toFixed(6)}, ${pos.lng.toFixed(6)}`,
+      `Xatolik: \u00B1${pos.accuracy} metr (${baho})`
+    ].join("\n")) + `\n${mapLinkHtml(pos.lat, pos.lng)}\n\n` + escapeHtml([
+      qatorlar.length || buzuq.length ? "Filiallargacha masofa:" : "Filial qo'shilmagan.",
+      ...qatorlar,
+      ...buzuq
+    ].join("\n"));
   }
   async function refreshBranches() {
     const [branches, employees] = await Promise.all([
@@ -14504,7 +14673,8 @@ Kompyuterda bu ko'p uchraydi: GPS yo'q, Wi-Fi ham o'chiq bo'lsa brauzer joyni um
   function renderTable() {
     const search = (document.getElementById("branchSearch").value || "").trim().toLowerCase();
     const rows = search ? _branches2.filter((b) => (b.name || "").toLowerCase().includes(search)) : _branches2;
-    document.getElementById("branchCount").textContent = search ? `${rows.length} / ${_branches2.length} ta filial` : `${_branches2.length} ta filial`;
+    const buzuqlar = _branches2.filter((b) => !validBranchCoords(b));
+    document.getElementById("branchCount").innerHTML = escapeHtml(search ? `${rows.length} / ${_branches2.length} ta filial` : `${_branches2.length} ta filial`) + (buzuqlar.length ? ` <span style="color:#C62828; font-weight:700;">\u2014 \u26A0\uFE0F ${buzuqlar.length} ta filialning koordinatasi noto'g'ri, tuzating!</span>` : "");
     const tbody2 = document.getElementById("branchesTable").querySelector("tbody");
     tbody2.innerHTML = "";
     if (!rows.length) {
@@ -14516,7 +14686,9 @@ Kompyuterda bu ko'p uchraydi: GPS yo'q, Wi-Fi ham o'chiq bo'lsa brauzer joyni um
     for (const branch of rows) {
       const tr = document.createElement("tr");
       const count = employeeCountFor(branch.id);
-      tr.innerHTML = `<td><strong>${escapeHtml(branch.name || "\u2014")}</strong></td><td class="muted" style="font-size:12px;">${Number(branch.lat).toFixed(6)}, ${Number(branch.lng).toFixed(6)}</td><td>${clampRadius(branch.radiusM)} m</td><td>${count} ta</td>`;
+      const togri = validBranchCoords(branch);
+      const koordinata = togri ? `${Number(branch.lat).toFixed(6)}, ${Number(branch.lng).toFixed(6)}<br>${mapLinkHtml(branch.lat, branch.lng)}` : `<span style="color:#C62828; font-weight:700;">\u26A0\uFE0F Noto'g'ri: ${escapeHtml(String(branch.lat))}, ${escapeHtml(String(branch.lng))}<br>\u270F\uFE0F bosib tuzating \u2014 bu filialda hech kim belgilana olmaydi</span>`;
+      tr.innerHTML = `<td><strong>${escapeHtml(branch.name || "\u2014")}</strong></td><td class="muted" style="font-size:12px;">${koordinata}</td><td>${clampRadius(branch.radiusM)} m</td><td>${count} ta</td>`;
       const actions = document.createElement("td");
       if (_canManage2) {
         const edit = document.createElement("button");
@@ -14579,6 +14751,10 @@ Telefonda: Google Maps ilovasini oching \u2192 kerakli joyni topib barmoqni bosi
       return;
     }
     const point = parseLocationLink(text);
+    if (point) {
+      fillBranchCoords(point.lat, point.lng, "Havoladan olindi", point.source);
+      return;
+    }
     if (!point) {
       errorEl.textContent = `Havoladan koordinata topilmadi.
 
@@ -14595,10 +14771,11 @@ Qabul qilinadi: Google Maps / Yandex / 2GIS havolasi, "41.311081, 69.240562" ko'
     errorEl.textContent = "";
     statusEl.textContent = "Joylashuv o'lchanmoqda\u2026";
     try {
-      const pos = await getBestPosition({ maxWaitMs: 8e3, targetAccuracyM: 15 });
-      document.getElementById("branchLat").value = pos.lat.toFixed(6);
-      document.getElementById("branchLng").value = pos.lng.toFixed(6);
-      statusEl.textContent = `Joylashuv olindi (GPS aniqligi ~${pos.accuracy} metr).`;
+      const pos = await getBestPosition({ maxWaitMs: 8e3, targetAccuracyM: 15, fresh: true });
+      fillBranchCoords(pos.lat, pos.lng, `Joylashuv olindi (aniqligi ~${pos.accuracy} metr)`);
+      if (pos.accuracy > 100) {
+        errorEl.textContent = `Diqqat: bu qurilma joylashuvni faqat \xB1${pos.accuracy} metr aniqlikda topdi \u2014 nuqta noto'g'ri bo'lishi mumkin. Telefonda GPS yoqib oling yoki Google Maps havolasidan foydalaning.`;
+      }
     } catch (err) {
       statusEl.textContent = "";
       errorEl.textContent = err.message;
@@ -14622,9 +14799,16 @@ Qabul qilinadi: Google Maps / Yandex / 2GIS havolasi, "41.311081, 69.240562" ko'
       errorEl.textContent = `"${name}" nomli filial allaqachon bor. Boshqa nom bering.`;
       return;
     }
-    if (!latRaw || !lngRaw || !Number.isFinite(Number(latRaw)) || !Number.isFinite(Number(lngRaw))) {
-      errorEl.textContent = "Koordinata belgilanmagan. Havoladan oling yoki hozirgi joylashuvni oling.";
+    if (!latRaw || !lngRaw) {
+      errorEl.textContent = "Koordinata belgilanmagan. Google Maps havolasini yuqoridagi maydonga qo'ying (kenglik va uzunlik o'zi to'ladi) yoki \"Hozirgi joylashuv\"ni bosing.";
       return;
+    }
+    {
+      const muammo = coordProblem(Number(latRaw.replace(",", ".")), Number(lngRaw.replace(",", ".")));
+      if (muammo) {
+        errorEl.textContent = muammo + "\n\nEng oson yo'li: Google Maps havolasini yuqoridagi maydonga qo'ying \u2014 kenglik va uzunlik o'zi to'ladi.";
+        return;
+      }
     }
     if (!Number.isFinite(radius) || radius < GEOFENCE_MIN_RADIUS_M) {
       errorEl.textContent = `Radius kamida ${GEOFENCE_MIN_RADIUS_M} metr bo'lishi kerak.`;
@@ -14634,9 +14818,38 @@ Qabul qilinadi: Google Maps / Yandex / 2GIS havolasi, "41.311081, 69.240562" ko'
       errorEl.textContent = `Radius ${GEOFENCE_MAX_RADIUS_M} metrdan oshmasligi kerak. Siz ${radius} metr kiritdingiz.`;
       return;
     }
-    const lat = Number(latRaw), lng = Number(lngRaw);
+    const lat = Number(latRaw.replace(",", ".")), lng = Number(lngRaw.replace(",", "."));
+    // Havola maydonidagi joy bilan kenglik/uzunlik bir-biriga mos kelishi shart.
+    const havolaMatni = document.getElementById("branchLink").value.trim();
+    if (havolaMatni && !isShortMapLink(havolaMatni)) {
+      const hp = parseLocationLink(havolaMatni);
+      if (hp) {
+        const farq = haversineMeters(hp.lat, hp.lng, lat, lng);
+        if (farq > 50) {
+          errorEl.textContent = `Havoladagi joy (${hp.lat.toFixed(6)}, ${hp.lng.toFixed(6)}) bilan Kenglik/Uzunlik maydonlaridagi joy bir-biridan ~${farq} metr uzoq.
+
+"Havoladan olish"ni bosing (yoki havolani o'chirib, koordinatani o'zingiz yozing).`;
+          return;
+        }
+      }
+    }
+    if (!insideUzbekistan(lat, lng)) {
+      const almashgan = insideUzbekistan(lng, lat);
+      const davom = await confirmDialog({
+        title: "Nuqta O'zbekistondan tashqarida",
+        message: `Siz kiritgan nuqta (${lat.toFixed(6)}, ${lng.toFixed(6)}) O'zbekiston hududida emas.` + (almashgan ? `
+
+Kenglik va uzunlik almashib qolgan ko'rinadi: to'g'risi ${lng.toFixed(6)}, ${lat.toFixed(6)} bo'lishi mumkin.` : "") + `
+
+Baribir saqlansinmi?`,
+        okText: "Ha, saqlansin",
+        cancelText: "Yo'q, tuzataman"
+      });
+      if (!davom) return;
+    }
     const overlap = _branches2.find((b) => {
       if (b.id === _editingId2) return false;
+      if (!validBranchCoords(b)) return false;
       const d = haversineMeters(Number(b.lat), Number(b.lng), lat, lng);
       return d < 30;
     });
@@ -14758,6 +14971,17 @@ DIQQAT: bu filialga ${employeeCount} ta xodim biriktirilgan. O'chirilsa, ular he
         await vaqtBilanCheklash(db2.ensureIdealAdmin(user.id), 2e4);
       } catch (err) {
         console.error("Ideal admin yaratilmadi:", err);
+        // 28.11.2026: avval xato faqat konsolga yozilardi - "admin" bilan
+        // kirib bo'lmasa, sababi ko'rinmasdi. Endi Super Admin'ga ko'rsatiladi.
+        alertDialog({
+          title: "Diqqat: asosiy admin sozlanmadi",
+          message: `Asosiy admin (login: admin) yaratilmadi yoki to'liq sozlanmadi, shuning uchun "admin" bilan kirib bo'lmasligi mumkin.
+
+Sabab: ${uzError(err)}
+
+Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan almashtirilmagan (Publish bosilmagan). Rules'ni yangilab, dasturdan chiqib qayta kiring.`
+        }).catch(() => {
+        });
       }
     }
     initBranding(db2);
@@ -14947,6 +15171,9 @@ DIQQAT: bu filialga ${employeeCount} ta xodim biriktirilgan. O'chirilsa, ular he
   // Versiyalar tarixi. Har safar yangi versiya chiqarilganda SHU RO'YXATGA
   // eng tepaga yangi qator qo'shiladi (n - ketma-ket raqam).
   var APP_CHANGELOG = [
+    { n: 28, d: "2026-11-28", note: "Rad etilgan kirishdan keyin kiosk to'xtab qolmaydi. Joylashuv har tekshiruvda yangidan o'lchanadi. Joylashuv: Google joy belgisi (pin) to'g'ri o'qiladi, Yandex/2GIS/OSM/gradus/vergulli raqamlar; noaniq GPS uchun aniq xabar; admin tugmalari har safar yangidan o'lchaydi." },
+    { n: 27, d: "2026-11-28", note: "Filial koordinatasi tekshiriladi (noto'g'ri raqam saqlanmaydi), havola qo'yilsa koordinata o'zi to'ladi, xaritada ko'rish havolasi. Noto'g'ri koordinatali filial ro'yxatda qizil belgilanadi." },
+    { n: 26, d: "2026-11-28", note: "Asosiy admin yaratilmasa, sababi Super Admin'ga ko'rsatiladi. Huquq bo'limi izohi yangilandi." },
     { n: 25, d: "2026-11-28", note: "Asosiy admin boshqa adminlarga ko'rinmaydi, paroli faqat o'ziga ko'rinadi. Boshqa adminlar adminlarni tahrirlay oladi, lekin o'chira olmaydi." },
     { n: 24, d: "2026-11-28", note: "Asosiy (ideal) admin: login admin. Uni hech kim o'chira olmaydi; boshqa adminlarni o'chirish va parolini almashtirish faqat unga ruxsat." },
     { n: 23, d: "2026-10-19", note: "Surat oynasi va Bonus/jarima jadvali: bugun kelmagan bo'lsa qizil \"Hali ishda emas\", kelgan bo'lsa kelish vaqti va ketish (yoki chiziqcha)." },
@@ -15012,7 +15239,7 @@ DIQQAT: bu filialga ${employeeCount} ta xodim biriktirilgan. O'chirilsa, ular he
   }
 
   // src/ui/appEntry.js
-  var BUILD_STAMP = "2026-11-28 11:00";
+  var BUILD_STAMP = "2026-11-28 18:00";
   console.log("Den Aroma build: " + BUILD_STAMP);
   var buildTag = document.createElement("div");
   buildTag.textContent = APP_CHANGELOG[0].n + "-versiya \u00b7 " + BUILD_STAMP;
