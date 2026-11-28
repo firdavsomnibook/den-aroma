@@ -4517,7 +4517,9 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     listEmployees: 18e4,
     listAllSchedules: 18e4,
     listScheduleHistory: 12e4,
-    listBranches: 3e5,
+    // 28.11.2026: 5 daqiqa edi - admin radiusni boshqa qurilmada o'zgartirsa,
+    // kiosk 5 daqiqagacha eski radius bilan ishlardi. Endi 10 soniya.
+    listBranches: 1e4,
     getSetting: 3e5,
     listAdmins: 12e4,
     listUsers: 12e4,
@@ -6077,18 +6079,41 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
   // lekin dastur yana 6 soniya "yaxshiroq aniqlik" kutib turdi - noutbukda
   // esa u hech qachon yaxshilanmaydi. Endi birinchi javobdan keyin
   // ko'pi bilan QOSHIMCHA_KUTISH davomida kutamiz, keyin boramiz.
-  var QOSHIMCHA_KUTISH_MS = 900;
-  // Ertalab xodimlar ketma-ket keladi. Qurilma qimirlamagan bo'lsa,
-  // har safar joylashuvni qaytadan aniqlash - bekor kutish. Oxirgi
-  // o'lchov bir daqiqa davomida qayta ishlatiladi.
+  // 28.11.2026: aniqlik uchun qayta yozildi.
+  //  * Birinchi o'lchovdan keyin YAXSHILASH_MS gacha kutiladi - telefonda
+  //    birinchi javob ko'pincha internet orqali taxminiy (±30-100 m),
+  //    haqiqiy GPS 2-3 soniyadan keyin keladi.
+  //  * Bir nechta o'lchov yig'iladi va eng aniqlarining aniqlikka qarab
+  //    tortilgan O'RTACHASI olinadi - GPS "sakrashi" kamayadi.
+  //  * Eskirgan (15 soniyadan eski) o'lchovlar tashlanadi.
+  var YAXSHILASH_MS = 3e3;
+  var KERAKLI_ANIQ_SONI = 3;
+  var ESKI_OLCHOV_MS = 15e3;
   var JOY_KESH_MS = 6e4;
   var _oxirgiJoy = null;
   var _oxirgiJoyVaqti = 0;
-  // fresh: true - eslab qolingan o'lchovni ishlatmay, hozir qaytadan
-  // o'lchash (admin "Hozirgi joylashuv" / "Tekshirish" tugmalari uchun).
-  // 28.11.2026: faqat aniq (100 metrgacha) o'lchov eslab qolinadi -
-  // noaniq o'lchov keyingi xodimlarga ham "hududda emassiz" bermasin.
+  // fresh: true - eslab qolingan o'lchovni ishlatmay, hozir qaytadan o'lchash.
+  // Faqat aniq (100 metrgacha) o'lchov eslab qolinadi.
   var ESLAB_QOLISH_ANIQLIK_M = 100;
+  function olchovlarniBirlashtir(royxat) {
+    if (!royxat.length) return null;
+    const engAniq = Math.min(...royxat.map((r) => r.accuracy || 9999));
+    const chegara = Math.max(engAniq * 1.5, engAniq + 5);
+    const tanlangan = royxat.filter((r) => (r.accuracy || 9999) <= chegara);
+    let sw = 0, slat = 0, slng = 0;
+    for (const r of tanlangan) {
+      const w = 1 / Math.pow(Math.max(r.accuracy || 1, 1), 2);
+      sw += w;
+      slat += r.lat * w;
+      slng += r.lng * w;
+    }
+    return {
+      lat: Math.round(slat / sw * 1e7) / 1e7,
+      lng: Math.round(slng / sw * 1e7) / 1e7,
+      accuracy: Math.round(engAniq),
+      readings: tanlangan.length
+    };
+  }
   function getBestPosition({ maxWaitMs = 6e3, targetAccuracyM = 20, fresh = false } = {}) {
     return new Promise((resolve, reject) => {
       if (!navigator.geolocation) {
@@ -6099,14 +6124,17 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
         resolve(_oxirgiJoy);
         return;
       }
-      let best = null;
+      const royxat = [];
       let done = false;
       let watchId = null;
+      let yaxshilashTimer = null;
       const finish2 = (err) => {
         if (done) return;
         done = true;
         if (watchId !== null) navigator.geolocation.clearWatch(watchId);
         clearTimeout(timer2);
+        clearTimeout(yaxshilashTimer);
+        const best = olchovlarniBirlashtir(royxat);
         if (best) {
           if (best.accuracy <= ESLAB_QOLISH_ANIQLIK_M) {
             _oxirgiJoy = best;
@@ -6122,25 +6150,26 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
       const timer2 = setTimeout(() => finish2(), maxWaitMs);
       watchId = navigator.geolocation.watchPosition(
         (pos) => {
+          if (pos.timestamp && Date.now() - pos.timestamp > ESKI_OLCHOV_MS) return;
           const reading = {
             lat: pos.coords.latitude,
             lng: pos.coords.longitude,
             accuracy: Math.round(pos.coords.accuracy || 0)
           };
-          const birinchi = !best;
-          if (!best || reading.accuracy < best.accuracy) best = reading;
-          if (best.accuracy <= targetAccuracyM) {
+          if (!Number.isFinite(reading.lat) || !Number.isFinite(reading.lng)) return;
+          royxat.push(reading);
+          const aniqlar = royxat.filter((r) => r.accuracy <= targetAccuracyM).length;
+          if (aniqlar >= KERAKLI_ANIQ_SONI) {
             finish2();
             return;
           }
-          if (birinchi) {
-            // Birinchi javob keldi. Yaxshirog'i kelsa olamiz, lekin
-            // uzoq kutmaymiz.
-            setTimeout(() => finish2(), QOSHIMCHA_KUTISH_MS);
+          if (royxat.length === 1) {
+            // Birinchi javob keldi - aniqroqlari kelishini qisqa kutamiz.
+            yaxshilashTimer = setTimeout(() => finish2(), YAXSHILASH_MS);
           }
         },
         (err) => {
-          if (best) {
+          if (royxat.length) {
             finish2();
             return;
           }
@@ -6300,11 +6329,8 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
       };
     }
     const distanceM = haversineMeters(cfg.lat, cfg.lng, position.lat, position.lng);
-    const effectiveRadius = Math.min(
-      GEOFENCE_MAX_RADIUS_M,
-      cfg.radiusM + Math.min(position.accuracy || 0, 150)
-    );
-    const allowed = distanceM <= effectiveRadius;
+    // 28.11.2026 so'rovi: radius ANIQ ishlasin - qurilma xatoligi qo'shilmaydi.
+    const allowed = distanceM <= cfg.radiusM;
     if (!allowed) _oxirgiJoy = null;
     const noaniq = !allowed && position.accuracy > NOANIQ_M;
     return {
@@ -6330,11 +6356,11 @@ Masofa: ~${distanceM} metr (ruxsat: ${cfg.radiusM} metr).`,
       if (!validBranchCoords(branch)) continue;
       const radius = clampRadius(branch.radiusM);
       const distanceM = haversineMeters(lat, lng, position.lat, position.lng);
-      const effectiveRadius = Math.min(
-        GEOFENCE_MAX_RADIUS_M,
-        radius + Math.min(position.accuracy || 0, 150)
-      );
-      matches.push({ branch, distanceM, radiusM: radius, inside: distanceM <= effectiveRadius });
+      // 28.11.2026 so'rovi: radius ANIQ metrda ishlasin. Avval radiusga
+      // qurilma xatoligi (150 metrgacha) qo'shilardi - 20 metr radius
+      // amalda 170 metrga aylanardi va natija har o'lchovda har xil
+      // chiqardi. Endi: masofa <= radius bo'lsa ichida, aks holda tashqarida.
+      matches.push({ branch, distanceM, radiusM: radius, inside: distanceM <= radius });
     }
     matches.sort((a, b) => a.distanceM - b.distanceM);
     return matches;
@@ -6379,7 +6405,19 @@ Administrator Filiallar bo'limida \u270F\uFE0F tugmasi orqali koordinatani tuzat
     } catch (err) {
       return { hasBranches: true, allowed: false, unavailable: true, reason: err.message };
     }
-    const matches = matchBranchesForPosition(usable, position);
+    let matches = matchBranchesForPosition(usable, position);
+    // 28.11.2026: chegaraga juda yaqin (farq qurilma xatoligidan kichik)
+    // bo'lsa - bir marta qayta o'lchab, ikkala o'lchovning o'rtachasi
+    // bilan qaytadan hisoblaymiz. Bir lahzalik GPS "sakrashi" xodimni
+    // nohaq rad etmasin.
+    if (!matches.some((m) => m.inside) && matches[0] && position.accuracy <= NOANIQ_M && matches[0].distanceM - matches[0].radiusM <= Math.max(position.accuracy, 15)) {
+      try {
+        const ikkinchi = await getBestPosition({ maxWaitMs: 6e3, targetAccuracyM: 30, fresh: true });
+        position = olchovlarniBirlashtir([position, ikkinchi]);
+        matches = matchBranchesForPosition(usable, position);
+      } catch (err) {
+      }
+    }
     const inside = matches.find((m) => m.inside);
     if (inside) {
       return {
@@ -6429,7 +6467,8 @@ Telefonda GPS (Joylashuv) yoqilganini tekshiring, deraza yoki eshikka yaqinroq t
       distanceM: nearest ? nearest.distanceM : null,
       accuracyM: position.accuracy,
       reason: nearest ? `Siz hech qaysi filial hududida emassiz.
-Eng yaqini: ${nearest.branch.name} \u2014 ~${nearest.distanceM} metr (ruxsat: ${nearest.radiusM} metr).` : "Siz hech qaysi filial hududida emassiz."
+Eng yaqini: ${nearest.branch.name} \u2014 ${nearest.distanceM} metr (radius: ${nearest.radiusM} metr, ${nearest.distanceM - nearest.radiusM} metr ortiq).
+Qurilma xatoligi: \xB1${position.accuracy} metr.` : "Siz hech qaysi filial hududida emassiz."
     };
   }
   function isStrictLocationEmployee(employee) {
@@ -12082,7 +12121,7 @@ Qabul qilinadi: Google Maps / Yandex / 2GIS havolasi, oddiy "41.311081, 69.24056
       const pos = await getBestPosition({ maxWaitMs: 8e3, targetAccuracyM: 15, fresh: true });
       const distance2 = haversineMeters(lat, lng, pos.lat, pos.lng);
       const radius = Number(document.getElementById("geofenceRadius").value) || 200;
-      statusEl.textContent = `Siz belgilangan nuqtadan ~${distance2} metr uzoqdasiz (ruxsat: ${radius} metr, GPS aniqligi ~${pos.accuracy} metr). ` + (distance2 <= radius + Math.min(pos.accuracy, 150) ? "\u2705 Hudud ichida." : "\u274C Hududdan tashqarida.");
+      statusEl.textContent = `Siz belgilangan nuqtadan ~${distance2} metr uzoqdasiz (ruxsat: ${radius} metr, GPS aniqligi ~${pos.accuracy} metr). ` + (distance2 <= radius ? "\u2705 Hudud ichida." : "\u274C Hududdan tashqarida.");
     } catch (err) {
       statusEl.textContent = "";
       errorEl.textContent = err.message;
@@ -14686,7 +14725,9 @@ Kompyuterda bu ko'p uchraydi: GPS yo'q, Wi-Fi ham o'chiq bo'lsa brauzer joyni um
     const qatorlar = branches.filter(validBranchCoords).map((b) => {
       const d = Math.round(haversineMeters(Number(b.lat), Number(b.lng), pos.lat, pos.lng));
       const r = clampRadius(b.radiusM);
-      return `  \u2022 ${b.name}: ~${d} metr (ruxsat ${r} m) \u2014 ${d <= r + Math.min(pos.accuracy || 0, 150) ? "ICHIDA \u2705" : "TASHQARIDA \u274C"}`;
+      const beqaror = pos.accuracy > r ? `
+      \u26A0\uFE0F Radius (${r} m) qurilma xatoligidan (\xB1${pos.accuracy} m) kichik \u2014 natija har safar har xil chiqishi mumkin. Telefondan foydalaning yoki radiusni kamida ${Math.ceil(pos.accuracy / 10) * 10} metr qiling.` : "";
+      return `  \u2022 ${b.name}: ${d} metr (radius ${r} m) \u2014 ${d <= r ? "ICHIDA \u2705" : `TASHQARIDA \u274C (${d - r} metr ortiq)`}${beqaror}`;
     });
     const baho = pos.accuracy <= 30 ? "\u2705 aniq" : pos.accuracy <= NOANIQ_M ? "\u{1F7E1} o'rtacha" : "\u274C noaniq \u2014 bu qurilmada GPS yo'q yoki signal yomon, xodimlar o'tmasligi mumkin";
     out.innerHTML = escapeHtml([
@@ -15230,6 +15271,8 @@ Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan alma
   // Versiyalar tarixi. Har safar yangi versiya chiqarilganda SHU RO'YXATGA
   // eng tepaga yangi qator qo'shiladi (n - ketma-ket raqam).
   var APP_CHANGELOG = [
+    { n: 33, d: "2026-11-28", note: "Joylashuv aniqroq: bir nechta o'lchovning o'rtachasi, GPS aniqlashishini kutish, chegara yaqinida qayta o'lchash." },
+    { n: 32, d: "2026-11-28", note: "Filial o'zgarishi kioskka 10 soniyada yetadi. Radius aniq metrda ishlaydi: masofa radiusdan oshmasa o'tadi (qurilma xatoligi qo'shilmaydi). Tekshiruvda ortiqcha metr va beqarorlik ogohlantirishi." },
     { n: 31, d: "2026-11-28", note: "Filial hududlari qoplashganda xodimning o'z filiali tanlanadi (qattiq nazoratda 'o'z ish joyingizda emassiz' xatosi tuzatildi)." },
     { n: 30, d: "2026-11-28", note: "Filial (va joylashuv qulfi) radiusi endi 5000 metrgacha." },
     { n: 29, d: "2026-11-28", note: "Qattiq nazoratdagi xodim: GPS'siz kompyuterda ham xatolik doirasi filial ichida bo'lsa o'tadi; rad etilsa aniq yechim yoziladi." },
@@ -15301,7 +15344,7 @@ Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan alma
   }
 
   // src/ui/appEntry.js
-  var BUILD_STAMP = "2026-11-28 19:10";
+  var BUILD_STAMP = "2026-11-28 20:05";
   console.log("Den Aroma build: " + BUILD_STAMP);
   var buildTag = document.createElement("div");
   buildTag.textContent = APP_CHANGELOG[0].n + "-versiya \u00b7 " + BUILD_STAMP;
