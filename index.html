@@ -5326,12 +5326,14 @@ table.data-table td { padding: 8px 10px; border-top: 1px solid #EEF0F7; font-siz
     const period = maybeSecondShift && hasSecondShift(schedule) ? 2 : 1;
     if (maybeSecondShift && period === 1) {
       const existingTime = hhmm(new Date(existing.checkInTime));
+      // 28.11.2026: xodim kelib-KETIB bo'lgan (ikkinchi smena yo'q) - buni ham aytamiz.
+      const ketganTime = hhmm(new Date(existing.checkOutTime));
       return {
         status: AttendanceStatus.ALREADY_CHECKED_IN,
         employeeName,
         timeStr: existingTime,
         dateStr: ddmmyyyy(dateKey),
-        message: `Siz bugun ${existingTime} da ishga kelgansiz.`
+        message: `Siz bugun ${existingTime} da ishga kelib, ${ketganTime} da ketgansiz.`
       };
     }
     let scheduledStart = null, scheduledEnd = null, expectedMinutes = null;
@@ -6444,14 +6446,28 @@ Eng yaqini: ${nearest.branch.name} \u2014 ~${nearest.distanceM} metr (ruxsat: ${
         reason: "Bu xodim uchun joylashuvsiz kirish taqiqlangan.\n\nTelefonda GPS (Joylashuv) yoqilganini va brauzerga joylashuvga ruxsat berilganini tekshiring, so'ng qayta urinib ko'ring."
       };
     }
+    // 28.11.2026: avval aniqlik 50 metrdan katta bo'lsa HAR DOIM rad
+    // etilardi - GPS'siz kompyuterda (±100-150 m) xodim filial o'rtasida
+    // tursa ham. Endi to'g'ri qoida: qurilmaning xatolik doirasi to'liq
+    // filial hududi ichiga sig'sa (masofa + xatolik <= radius + 50 m),
+    // xodim aniq ish joyida - o'tadi.
     const accuracy = Number(g.accuracyM);
-    if (!Number.isFinite(accuracy) || accuracy > STRICT_LOCATION_MAX_ACCURACY_M) {
+    const radius = Number(g.radiusM);
+    const masofa = Number(g.distanceM);
+    const aniq = Number.isFinite(accuracy) && accuracy <= STRICT_LOCATION_MAX_ACCURACY_M;
+    const doiraIchida = Number.isFinite(accuracy) && Number.isFinite(radius) && Number.isFinite(masofa) && accuracy <= 500 && masofa + accuracy <= radius + STRICT_LOCATION_MAX_ACCURACY_M;
+    if (!aniq && !doiraIchida) {
+      const kerakRadius = Number.isFinite(masofa) && Number.isFinite(accuracy) ? Math.ceil((masofa + accuracy - STRICT_LOCATION_MAX_ACCURACY_M) / 10) * 10 : null;
+      const radiusMaslahat = kerakRadius != null && accuracy <= 500 && kerakRadius <= GEOFENCE_MAX_RADIUS_M ? `
+\u2022 yoki administrator filial radiusini kamida ${Math.max(kerakRadius, GEOFENCE_MIN_RADIUS_M)} metr qilsin` : "";
       return {
         allowed: false,
         title: "Joylashuv aniqligi yetarli emas",
-        reason: `Telefon joylashuvni faqat \xB1${Number.isFinite(accuracy) ? accuracy : "?"} metr aniqlikda ko'rsatdi (talab: \xB1${STRICT_LOCATION_MAX_ACCURACY_M} metrgacha).
+        reason: `Qurilma joylashuvni \xB1${Number.isFinite(accuracy) ? accuracy : "?"} metr aniqlikda ko'rsatdi` + (Number.isFinite(masofa) && Number.isFinite(radius) ? ` (filialgacha ~${masofa} m, filial radiusi ${radius} m)` : "") + `. Bu xodim uchun qattiq nazorat yoqilgan \u2014 dastur u aynan ish joyida ekaniga ishonch hosil qila olmadi.
 
-Ochiq joyga chiqing yoki bir necha soniya kutib, qayta urinib ko'ring. Telefon sozlamalarida joylashuv rejimi "Aniq" (High accuracy) bo'lsin.`
+Yechim:
+\u2022 telefondan belgilang (telefon GPS'i 5-20 metr aniqlik beradi)` + radiusMaslahat + `
+\u2022 yoki Xodimlar bo'limida bu xodimning "qattiq nazorat" belgisini olib tashlang.`
       };
     }
     if (employee.branchId && g.branch && g.branch.id !== employee.branchId) {
@@ -8175,6 +8191,7 @@ Qattiq nazorat yoqilgan \u2014 faqat o'z ish joyingizda belgilana oladi.`
           measured: true,
           accuracyM: branchResult.accuracyM != null ? branchResult.accuracyM : null,
           distanceM: branchResult.distanceM != null ? branchResult.distanceM : null,
+          radiusM: clampRadius(branchResult.branch && branchResult.branch.radiusM),
           branch: branchResult.branch
         };
         return { allowed: true, branch: branchResult.branch };
@@ -8215,6 +8232,7 @@ Qattiq nazorat yoqilgan \u2014 faqat o'z ish joyingizda belgilana oladi.`
       measured: !geo.disabled && !geo.misconfigured && !geo.unavailable,
       accuracyM: geo.accuracyM != null ? geo.accuracyM : null,
       distanceM: geo.distanceM != null ? geo.distanceM : null,
+      radiusM: geo.radiusM != null ? geo.radiusM : null,
       branch: null
     };
     if (!geo.allowed && geo.distanceM != null && geo.distanceM > UZOQ_URINISH_M && !geo.lowAccuracy) {
@@ -15171,6 +15189,7 @@ Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan alma
   // Versiyalar tarixi. Har safar yangi versiya chiqarilganda SHU RO'YXATGA
   // eng tepaga yangi qator qo'shiladi (n - ketma-ket raqam).
   var APP_CHANGELOG = [
+    { n: 29, d: "2026-11-28", note: "Qattiq nazoratdagi xodim: GPS'siz kompyuterda ham xatolik doirasi filial ichida bo'lsa o'tadi; rad etilsa aniq yechim yoziladi." },
     { n: 28, d: "2026-11-28", note: "Rad etilgan kirishdan keyin kiosk to'xtab qolmaydi. Joylashuv har tekshiruvda yangidan o'lchanadi. Joylashuv: Google joy belgisi (pin) to'g'ri o'qiladi, Yandex/2GIS/OSM/gradus/vergulli raqamlar; noaniq GPS uchun aniq xabar; admin tugmalari har safar yangidan o'lchaydi." },
     { n: 27, d: "2026-11-28", note: "Filial koordinatasi tekshiriladi (noto'g'ri raqam saqlanmaydi), havola qo'yilsa koordinata o'zi to'ladi, xaritada ko'rish havolasi. Noto'g'ri koordinatali filial ro'yxatda qizil belgilanadi." },
     { n: 26, d: "2026-11-28", note: "Asosiy admin yaratilmasa, sababi Super Admin'ga ko'rsatiladi. Huquq bo'limi izohi yangilandi." },
@@ -15239,7 +15258,7 @@ Ko'pincha sabab - Firebase Console > Firestore > Rules yangi qoidalar bilan alma
   }
 
   // src/ui/appEntry.js
-  var BUILD_STAMP = "2026-11-28 18:00";
+  var BUILD_STAMP = "2026-11-28 18:30";
   console.log("Den Aroma build: " + BUILD_STAMP);
   var buildTag = document.createElement("div");
   buildTag.textContent = APP_CHANGELOG[0].n + "-versiya \u00b7 " + BUILD_STAMP;
